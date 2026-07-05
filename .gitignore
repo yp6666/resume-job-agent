@@ -1,0 +1,22 @@
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+.env
+
+# Local runtime data and secrets
+*.db
+*.sqlite
+*.sqlite3
+data/runtime/
+data/browser/
+data/objects/
+data/*.db
+
+# Generated outputs and local scratch files
+output/
+tmp/
+*.log
+
+# Local files
+.DS_Store

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LLM 配置 · 智能求职助手</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body class="settings-body">
+    <a class="skip-link" href="#settingsForm">跳到配置表单</a>
+    <header class="settings-header">
+      <a class="back-link" href="/" aria-label="返回 Agent 对话">← 返回对话</a>
+      <div><p class="section-label">Model runtime</p><h1>LLM 配置</h1><p>选择供应商，或填写任意 OpenAI-compatible 地址。系统会根据端点和模型自动识别。</p></div>
+    </header>
+
+    <main class="settings-layout">
+      <form id="settingsForm" class="settings-panel">
+        <div class="setting-row toggle-row">
+          <div><label for="llmEnabled">启用 LLM</label><p>关闭后助手不会生成对话回复、求职方向或岗位内容。</p></div>
+          <input id="llmEnabled" class="switch" type="checkbox" role="switch" />
+        </div>
+        <div class="form-field"><label for="llmProvider">供应商</label><select id="llmProvider" name="provider"></select></div>
+        <div class="form-field"><label for="llmBaseUrl">API Base URL</label><input id="llmBaseUrl" name="baseUrl" type="url" spellcheck="false" autocomplete="url" /><p>修改地址或模型时，会自动更新供应商识别结果。</p></div>
+        <div class="form-field"><label for="llmApiKey">API Key</label><input id="llmApiKey" name="apiKey" type="password" placeholder="输入 API Key" autocomplete="off" /><p>仅保存在当前标签页的 sessionStorage，不写入项目文件或 localStorage。</p></div>
+        <div class="form-field"><label for="llmModel">模型</label><input id="llmModel" name="model" list="modelOptions" autocomplete="off" spellcheck="false" /><datalist id="modelOptions"></datalist></div>
+        <div class="connection-row">
+          <div class="connection-state"><span class="status-dot" id="connectionDot" aria-hidden="true"></span><span id="llmStatus" role="status">等待配置</span></div>
+          <button id="detectModels" class="button secondary" type="button">识别可用模型</button>
+        </div>
+        <div class="settings-actions"><button id="resetConfig" class="button ghost" type="button">恢复默认</button><button class="button primary" type="submit">保存配置</button></div>
+      </form>
+
+      <aside class="settings-aside" aria-labelledby="adaptiveTitle">
+        <p class="section-label">Adaptive routing</p><h2 id="adaptiveTitle">自动适配</h2>
+        <dl><div><dt>当前供应商</dt><dd id="detectedProvider">未识别</dd></div><div><dt>当前模型</dt><dd id="detectedModel">未设置</dd></div><div><dt>调用协议</dt><dd>OpenAI-compatible</dd></div></dl>
+        <p>预设覆盖 DeepSeek、OpenAI、Gemini、通义千问、智谱、Moonshot、硅基流动、OpenRouter、火山方舟和 Ollama。</p>
+      </aside>
+    </main>
+    <script src="/assets/settings.js" defer></script>
+  </body>
+</html>

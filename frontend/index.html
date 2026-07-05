@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>智能求职助手</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body class="app-body">
+    <a class="skip-link" href="#conversation">跳到对话</a>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="求职助手信息">
+        <a class="brand" href="/" aria-label="智能求职助手首页">
+          <span class="brand-mark" aria-hidden="true">JA</span>
+          <span><strong>智能求职助手</strong><small>Resume-driven workspace</small></span>
+        </a>
+        <section class="sidebar-section" aria-labelledby="sessionTitle">
+          <div class="session-heading">
+            <p class="section-label" id="sessionTitle">会话</p>
+            <button id="newSession" class="icon-button" type="button" title="新建会话" aria-label="新建会话">＋</button>
+          </div>
+          <div class="session-bulkbar" aria-label="会话批量操作">
+            <button id="toggleSessionSelect" class="text-button" type="button">选择</button>
+            <button id="toggleSelectAllSessions" class="text-button" type="button" hidden>全选</button>
+            <button id="deleteSelectedSessions" class="text-button danger" type="button" disabled>删除</button>
+          </div>
+          <div id="sessionList" class="session-list" aria-live="polite"></div>
+          <button id="toggleSessionsExpanded" class="session-expand" type="button" hidden>展开更多</button>
+        </section>
+        <section class="sidebar-section login-summary" aria-labelledby="loginTitle">
+          <p class="section-label" id="loginTitle">智联登录</p>
+          <div class="login-state"><span class="login-dot" id="zhilianLoginDot" aria-hidden="true"></span><span id="zhilianLoginText">未登录</span></div>
+          <button id="zhilianLoginButton" class="login-button" type="button">登录智联</button>
+        </section>
+        <section class="sidebar-section workflow-section" aria-labelledby="workflowTitle">
+          <div class="workflow-heading">
+            <p class="section-label" id="workflowTitle">Workflow 待办</p>
+            <span>0 / 4</span>
+          </div>
+          <ol class="workflow-list">
+            <li data-workflow-step="resume">
+              <span class="workflow-marker">1</span>
+              <span><strong>上传并解析简历</strong><small>进行中</small></span>
+            </li>
+            <li data-workflow-step="requirements">
+              <span class="workflow-marker">2</span>
+              <span><strong>判断求职方向</strong><small>待处理</small></span>
+            </li>
+            <li data-workflow-step="screening">
+              <span class="workflow-marker">3</span>
+              <span><strong>招聘平台筛选</strong><small>待处理</small></span>
+            </li>
+            <li data-workflow-step="application">
+              <span class="workflow-marker">4</span>
+              <span><strong>自动投递岗位</strong><small>待处理</small></span>
+            </li>
+          </ol>
+        </section>
+        <section class="sidebar-section resume-summary" aria-labelledby="resumeTitle">
+          <p class="section-label" id="resumeTitle">简历</p>
+          <p id="resumeStatus">尚未上传</p>
+          <div id="resumeSkills" class="compact-tags" aria-live="polite"></div>
+        </section>
+        <div class="sidebar-footer">
+          <a class="settings-link" href="/settings">
+            <span aria-hidden="true">⚙</span><span>LLM 配置</span><span class="model-badge" id="modelBadge">需要配置</span>
+          </a>
+          <p class="privacy-note">API Key 仅保留在当前浏览器标签页。</p>
+        </div>
+      </aside>
+
+      <main class="chat-workspace" id="conversation">
+        <header class="chat-header">
+          <div><h1>智能求职助手</h1><p>上传简历，我会先判断适合的求职方向，再按你的偏好筛选并投递。</p></div>
+          <div class="header-actions">
+            <div class="runtime-status"><span class="status-dot" id="apiDot" aria-hidden="true"></span><span id="apiStatus" role="status">服务检查中</span><span class="mode-label">自动投递</span></div>
+            <a class="mobile-settings" href="/settings" aria-label="打开 LLM 配置" title="LLM 配置">⚙</a>
+          </div>
+        </header>
+
+        <section class="message-list" id="messageList" aria-live="polite" aria-label="Agent 对话"></section>
+
+        <section class="composer-wrap" aria-label="发送消息">
+          <form id="chatForm" class="composer">
+            <textarea id="agentMessage" name="message" rows="1" placeholder="告诉我城市、薪资、实习/全职或其他偏好..." aria-label="给智能求职助手发消息"></textarea>
+            <div class="composer-actions">
+              <input id="resumePdf" name="resumePdf" type="file" accept=".pdf,.txt,.md" hidden />
+              <label class="upload-button" for="resumePdf" title="上传简历 PDF、Markdown 或文本"><span aria-hidden="true">＋</span><span>上传简历</span></label>
+              <span class="composer-hint">Enter 发送，Shift + Enter 换行</span>
+              <button id="agentChat" class="send-button" type="submit">发送</button>
+            </div>
+          </form>
+          <p class="safety-copy" id="composerGate">筛选完成后会自动投递；每批 5 个，间隔 5 分钟，岗位不会重复。</p>
+        </section>
+      </main>
+
+      <aside class="application-panel" aria-labelledby="applicationPanelTitle">
+        <header class="application-panel-header">
+          <div><p class="section-label">自动投递</p><h2 id="applicationPanelTitle">投递记录</h2></div>
+          <span class="application-total" id="applicationTotal">0</span>
+        </header>
+        <form class="automation-settings" id="automationSettingsForm" aria-label="自动投递参数">
+          <div class="automation-settings-heading">
+            <div>
+              <strong>投递节奏</strong>
+              <span>按当前会话单独保存</span>
+            </div>
+            <span class="settings-state" id="automationSettingsStatus" role="status">已保存</span>
+          </div>
+          <div class="automation-settings-grid">
+            <label for="automationBatchSize">
+              <span class="settings-label">每批投递</span>
+              <span class="automation-number"><input id="automationBatchSize" type="number" min="1" max="10" value="5" required><small>个</small></span>
+            </label>
+            <label for="automationTotalLimit">
+              <span class="settings-label">总上限</span>
+              <span class="automation-number"><input id="automationTotalLimit" type="number" min="1" max="100" value="20" required><small>个</small></span>
+            </label>
+            <label for="automationCooldownMinutes">
+              <span class="settings-label">批次休息</span>
+              <span class="automation-number"><input id="automationCooldownMinutes" type="number" min="0" max="120" value="5" required><small>分钟</small></span>
+            </label>
+          </div>
+          <button class="automation-settings-save" id="automationSettingsSave" type="submit">应用设置</button>
+        </form>
+        <div class="automation-state" role="status">
+          <span class="automation-dot" id="automationDot" aria-hidden="true"></span>
+          <div><strong id="automationStatus">尚未开始</strong><small id="automationMeta">完成搜索后自动启动</small></div>
+        </div>
+        <section class="application-stats" aria-label="投递统计">
+          <div><strong id="applicationAttempted">0</strong><span>已尝试</span></div>
+          <div><strong id="applicationQueued">0</strong><span>队列剩余</span></div>
+          <div><strong id="applicationSalaryRange">暂无</strong><span>薪资覆盖</span></div>
+        </section>
+        <div class="application-breakdown" id="applicationBreakdown" aria-live="polite"></div>
+        <div class="application-history" id="applicationHistory" aria-live="polite">
+          <p class="application-empty">还没有已投递岗位</p>
+        </div>
+      </aside>
+    </div>
+    <script src="/assets/app.js" defer></script>
+  </body>
+</html>
