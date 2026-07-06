@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 from threading import RLock, Thread
 from time import monotonic, sleep
@@ -13,9 +14,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .agent import InternshipMatchAgent
-from .agent_graph import LangGraphJobAgent, initial_agent_state, merge_user_message, set_resume_profile
+from .agent_graph import LangGraphJobAgent, _extract_json_object, initial_agent_state, merge_user_message, set_resume_profile
 from .job_collector import JobCollector
-from .llm import LLMConfig, LLMError, OpenAICompatibleLLM, identify_provider, provider_options
+from .llm import LLMConfig, LLMError, LLMTimeoutError, OpenAICompatibleLLM, identify_provider, provider_options
 from .parsers import parse_job_text, parse_resume
 from .runtime_store import RuntimeStore
 from .search import LocalJobSearchAgent
@@ -25,6 +26,7 @@ from .zhilian_tools import (
     apply_zhilian_job,
     check_zhilian_login,
     extract_preferences,
+    missing_preference_fields,
     open_zhilian_login,
     parse_resume_pdf_bytes,
     plans_as_dicts,
@@ -41,7 +43,7 @@ job_agent = LangGraphJobAgent()
 agent_sessions: dict[str, dict] = {}
 AUTO_APPLY_BATCH_SIZE = 5
 AUTO_APPLY_COOLDOWN_SECONDS = 300
-AUTO_APPLY_TOTAL_LIMIT = 20
+SUCCESSFUL_APPLICATION_STATUSES = {"submitted", "already_submitted"}
 _SESSION_LOCK = RLock()
 _AUTO_APPLY_LOCK = RLock()
 _AUTO_APPLY_THREADS: dict[str, Thread] = {}
@@ -79,13 +81,12 @@ class LLMConfigRequest(BaseModel):
     api_key: str = ""
     model: str = ""
     enabled: bool = True
-    timeout: int = 20
+    timeout: int = 45
 
 
 class AgentChatRequest(BaseModel):
     session_id: str = "default"
     message: str = Field(..., min_length=1)
-    dry_run: bool = True
     llm_config: dict | None = None
 
 
@@ -93,14 +94,12 @@ class ZhilianSearchRequest(BaseModel):
     session_id: str = "default"
     message: str = ""
     limit: int = 5
-    dry_run: bool = True
 
 
 class ZhilianApplyRequest(BaseModel):
     session_id: str = "default"
     job_ids: list[str] = Field(default_factory=list)
     confirm_apply: bool = False
-    dry_run: bool = True
 
 
 class RenameSessionRequest(BaseModel):
@@ -113,8 +112,11 @@ class DeleteSessionsRequest(BaseModel):
 
 class ApplicationSettingsRequest(BaseModel):
     batch_size: int = Field(default=AUTO_APPLY_BATCH_SIZE, ge=1, le=10)
-    total_limit: int = Field(default=AUTO_APPLY_TOTAL_LIMIT, ge=1, le=100)
     cooldown_minutes: int = Field(default=AUTO_APPLY_COOLDOWN_SECONDS // 60, ge=0, le=120)
+
+
+class AgentRunControlRequest(BaseModel):
+    action: str = "pause_current_run"
 
 
 @app.get("/health")
@@ -308,32 +310,29 @@ def agent_sessions_delete(req: DeleteSessionsRequest) -> dict:
 def agent_application_status(session_id: str) -> dict:
     state = _session(session_id)
     automation = state.get("application_automation") or {}
-    if state.get("application_queue") and automation.get("status") != "verification_required":
+    if state.get("application_queue") and automation.get("status") not in {
+        "verification_required",
+        "paused",
+        "browser_closed",
+    }:
         _ensure_auto_apply_worker(session_id)
     return _application_status_payload(state)
 
 
 @app.put("/agent/application-settings/{session_id}")
 def agent_application_settings(session_id: str, req: ApplicationSettingsRequest) -> dict:
-    if req.batch_size > req.total_limit:
-        raise HTTPException(status_code=400, detail="单批数量不能大于总投递上限。")
     state = _session(session_id)
     settings = {
         "batch_size": req.batch_size,
-        "total_limit": req.total_limit,
         "cooldown_seconds": req.cooldown_minutes * 60,
     }
     state["application_settings"] = settings
-    attempted = len(state.get("application_history", []))
-    remaining_limit = max(0, req.total_limit - attempted)
-    state["application_queue"] = list(state.get("application_queue", []))[:remaining_limit]
     automation = state.get("application_automation") or {}
     automation.update(
         {
             "batch_size": req.batch_size,
             "cooldown_seconds": req.cooldown_minutes * 60,
-            "total_limit": req.total_limit,
-            "queued_count": len(state["application_queue"]),
+            "queued_count": len(state.get("application_queue", [])),
         }
     )
     if automation.get("status") == "cooling":
@@ -341,13 +340,61 @@ def agent_application_settings(session_id: str, req: ApplicationSettingsRequest)
             datetime.now(UTC).timestamp() + req.cooldown_minutes * 60,
             UTC,
         ).isoformat()
-    if not state["application_queue"] and attempted >= req.total_limit:
-        automation.update({"status": "completed", "cooling_until": ""})
     state["application_automation"] = automation
     _save_session(session_id, state)
-    if state["application_queue"]:
+    if state.get("application_queue") and automation.get("status") not in {"paused", "browser_closed"}:
         _ensure_auto_apply_worker(session_id)
     return _application_status_payload(state)
+
+
+@app.post("/agent/run-control/{session_id}")
+def agent_run_control(session_id: str, req: AgentRunControlRequest) -> dict:
+    if req.action not in {"pause_current_run", "cancel_current_run"}:
+        raise HTTPException(status_code=400, detail="未知的运行控制动作。")
+    state = _session(session_id)
+    run = state.get("current_run") or {}
+    now = datetime.now(UTC).isoformat()
+    if not run or run.get("status") not in {"running", "cancelling"}:
+        automation = state.get("application_automation") or {}
+        if automation.get("status") in {"queued", "running", "cooling"}:
+            automation.update(
+                {
+                    "status": "paused",
+                    "paused_at": now,
+                    "pause_reason": "用户暂停当前自动化任务",
+                    "cooling_until": "",
+                    "queued_count": len(state.get("application_queue", [])),
+                }
+            )
+            state["application_automation"] = automation
+            state["current_run"] = {
+                "run_id": f"run-{uuid.uuid4().hex[:12]}",
+                "type": "auto_apply",
+                "stage": "paused",
+                "status": "cancelled",
+                "cancel_requested": True,
+                "cancelled_at": now,
+                "summary": "用户暂停了自动投递任务。",
+            }
+            _save_session(session_id, state)
+            return {"cancelled": True, "message": "已暂停当前自动投递任务。", "current_run": state["current_run"]}
+        return {"cancelled": False, "message": "当前没有正在运行的任务。", "current_run": run}
+    run.update({"cancel_requested": True, "status": "cancelling", "cancelled_at": now})
+    state["current_run"] = run
+    automation = state.get("application_automation") or {}
+    if automation.get("status") in {"queued", "running", "cooling"}:
+        automation.update(
+            {
+                "status": "paused",
+                "paused_at": now,
+                "pause_reason": "用户暂停当前运行",
+                "cooling_until": "",
+                "queued_count": len(state.get("application_queue", [])),
+            }
+        )
+        state["application_automation"] = automation
+    _save_session(session_id, state)
+    return {"cancelled": True, "message": "已请求暂停当前操作。", "current_run": run}
 
 
 @app.get("/agent/preflight/{session_id}")
@@ -393,47 +440,76 @@ def agent_chat(req: AgentChatRequest) -> dict:
     preflight = _preflight_payload(state, _zhilian_login_from_state(state))
     if not preflight["ready"]:
         raise HTTPException(status_code=428, detail=preflight["message"])
-    if _is_auto_apply_resume_message(req.message):
-        resumed = _resume_auto_apply_turn(req.session_id, state, req.message, req.dry_run)
+    run_id = _start_current_run(req.session_id, state, "chat", "classifying_intent")
+    try:
+        turn_intent = _classify_chat_turn_intent(req.message, state, config_data)
+    except LLMTimeoutError as exc:
+        _finish_current_run(req.session_id, run_id, "failed", f"模型响应超时：{exc}")
+        _raise_llm_timeout(req.session_id, state, req.message, exc)
+    paused = _pause_response_if_cancelled(req.session_id, run_id, state, req.message)
+    if paused is not None:
+        return _agent_response(req.session_id, paused)
+    auto_apply_resume = turn_intent == "resume_auto_apply"
+    if auto_apply_resume:
+        resumed = _resume_auto_apply_turn(req.session_id, state, req.message)
         if resumed is not None:
+            _finish_current_run(req.session_id, run_id, "completed", "恢复自动投递队列")
             return _agent_response(req.session_id, resumed)
     state = _reset_turn_outputs(state)
     _ensure_session_alias_from_message(state, req.message)
     state = merge_user_message(state, req.message)
-    state["dry_run"] = req.dry_run
     state["llm_config"] = config_data or {}
+    if turn_intent == "search_more_jobs" or (auto_apply_resume and _can_force_next_auto_apply_search(state)):
+        state["force_zhilian_search"] = True
+    _update_current_run(req.session_id, run_id, "agent_invoking")
     _set_chat_active(req.session_id, True)
     try:
         state = job_agent.invoke(state)
+        paused = _pause_response_if_cancelled(req.session_id, run_id, state, req.message)
+        if paused is not None:
+            return _agent_response(req.session_id, paused)
+    except LLMTimeoutError as exc:
+        message = f"模型响应超时：{exc}"
+        state["assistant_message"] = message
+        state["messages"].append({"role": "assistant", "content": message})
+        _save_session(req.session_id, state)
+        _finish_current_run(req.session_id, run_id, "failed", message)
+        raise HTTPException(status_code=504, detail=message) from exc
     except RuntimeError as exc:
         message = str(exc)
         if "浏览器数据目录正在被另一个浏览器进程占用" in message:
             state["assistant_message"] = message
             state["messages"].append({"role": "assistant", "content": message})
             _save_session(req.session_id, state)
+            _finish_current_run(req.session_id, run_id, "failed", message)
             raise HTTPException(status_code=409, detail=message) from exc
         if "登录" in message:
             _set_zhilian_login(state, {"logged_in": False, "reason": "智联登录态可能已过期，请重新登录。"})
             _save_session(req.session_id, state)
+            _finish_current_run(req.session_id, run_id, "failed", "智联登录态可能已过期")
             raise HTTPException(status_code=428, detail="智联登录态可能已过期，请重新登录。") from exc
         state["assistant_message"] = f"招聘平台工具执行失败：{message}"
         state["messages"].append({"role": "assistant", "content": state["assistant_message"]})
         _save_session(req.session_id, state)
+        _finish_current_run(req.session_id, run_id, "failed", state["assistant_message"])
         raise HTTPException(status_code=502, detail=state["assistant_message"]) from exc
     except Exception as exc:
         message = str(exc) or exc.__class__.__name__
         state["assistant_message"] = f"招聘平台工具执行失败：{message}"
         state["messages"].append({"role": "assistant", "content": state["assistant_message"]})
         _save_session(req.session_id, state)
+        _finish_current_run(req.session_id, run_id, "failed", state["assistant_message"])
         raise HTTPException(status_code=502, detail=state["assistant_message"]) from exc
     finally:
         _set_chat_active(req.session_id, False)
     state.pop("llm_config", None)
+    state.pop("force_zhilian_search", None)
     state = _merge_background_application_state(state, runtime_store.load_session(req.session_id))
     _save_session(req.session_id, state)
-    if "tool:search_zhilian_jobs" in state.get("events", []) and not state.get("dry_run", True):
+    if "tool:search_zhilian_jobs" in state.get("events", []):
         _enqueue_auto_applications(req.session_id, state)
         state = _session(req.session_id)
+    _finish_current_run(req.session_id, run_id, "completed", "本轮 Agent 执行完成")
     return _agent_response(req.session_id, state)
 
 
@@ -451,10 +527,9 @@ def agent_search_zhilian(req: ZhilianSearchRequest) -> dict:
         state = merge_user_message(state, req.message)
         current = JobPreferences(**state.get("preferences", {}))
         state["preferences"] = extract_preferences(req.message, current).__dict__
-    state["dry_run"] = req.dry_run
     state = job_agent.invoke(state)
     _save_session(req.session_id, state)
-    if "tool:search_zhilian_jobs" in state.get("events", []) and not state.get("dry_run", True):
+    if "tool:search_zhilian_jobs" in state.get("events", []):
         _enqueue_auto_applications(req.session_id, state)
         state = _session(req.session_id)
     return _agent_response(req.session_id, state)
@@ -486,7 +561,6 @@ def agent_apply_zhilian(req: ZhilianApplyRequest) -> dict:
             apply_zhilian_job(
                 job,
                 confirm=req.confirm_apply,
-                dry_run=req.dry_run,
                 session_id=req.session_id,
             )
             for job in selected_jobs
@@ -496,7 +570,6 @@ def agent_apply_zhilian(req: ZhilianApplyRequest) -> dict:
     state["application_plans"] = plans_as_dicts(plans)
     state["selected_job_ids"] = requested_ids
     state["confirm_apply"] = req.confirm_apply
-    state["dry_run"] = req.dry_run
     state["events"] = [
         *[event for event in state.get("events", []) if event != "tool:apply_zhilian_job"],
         "tool:apply_zhilian_job",
@@ -527,6 +600,90 @@ def build_llm(config_data: dict | None) -> OpenAICompatibleLLM | None:
     return OpenAICompatibleLLM(config)
 
 
+def _start_current_run(session_id: str, state: dict, run_type: str, stage: str) -> str:
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+    previous_run = state.get("current_run") or {}
+    if previous_run:
+        state["last_run"] = previous_run
+    state["current_run"] = {
+        "run_id": run_id,
+        "type": run_type,
+        "stage": stage,
+        "status": "running",
+        "cancel_requested": False,
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    _save_session(session_id, state)
+    return run_id
+
+
+def _update_current_run(session_id: str, run_id: str, stage: str) -> None:
+    state = runtime_store.load_session(session_id)
+    if not state:
+        return
+    run = state.get("current_run") or {}
+    if run.get("run_id") != run_id:
+        return
+    run.update({"stage": stage, "status": run.get("status") or "running", "updated_at": datetime.now(UTC).isoformat()})
+    state["current_run"] = run
+    _save_session(session_id, state)
+
+
+def _finish_current_run(session_id: str, run_id: str, status: str, summary: str = "") -> None:
+    state = runtime_store.load_session(session_id)
+    if not state:
+        return
+    run = state.get("current_run") or {}
+    if run.get("run_id") != run_id:
+        return
+    run.update(
+        {
+            "status": status,
+            "summary": summary,
+            "finished_at": datetime.now(UTC).isoformat(),
+            "cancel_requested": status == "cancelled" or bool(run.get("cancel_requested")),
+        }
+    )
+    state["current_run"] = run
+    _save_session(session_id, state)
+
+
+def _run_cancel_requested(session_id: str, run_id: str | None = None) -> bool:
+    state = runtime_store.load_session(session_id)
+    if not state:
+        return False
+    run = state.get("current_run") or {}
+    if run_id and run.get("run_id") != run_id:
+        return False
+    return bool(run.get("cancel_requested"))
+
+
+def _pause_response_if_cancelled(session_id: str, run_id: str, state: dict, user_message: str) -> dict | None:
+    if not _run_cancel_requested(session_id, run_id):
+        return None
+    latest = runtime_store.load_session(session_id) or state
+    paused_run = latest.get("current_run") or {}
+    message = "已暂停当前操作。你可以继续补充需求、询问刚才状态，或让我重新开始。"
+    latest = _reset_turn_outputs(latest)
+    _ensure_session_alias_from_message(latest, user_message)
+    messages = latest.setdefault("messages", [])
+    if not messages or messages[-1].get("role") != "user" or messages[-1].get("content") != user_message:
+        latest = merge_user_message(latest, user_message)
+    latest["assistant_message"] = message
+    latest.setdefault("messages", []).append({"role": "assistant", "content": message})
+    paused_run.update(
+        {
+            "status": "cancelled",
+            "cancel_requested": True,
+            "summary": message,
+            "cancelled_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    latest["current_run"] = paused_run
+    _save_session(session_id, latest)
+    return latest
+
+
 def _session(session_id: str) -> dict:
     with _SESSION_LOCK:
         state = runtime_store.load_session(session_id)
@@ -552,31 +709,100 @@ def _merge_background_application_state(state: dict, latest: dict | None) -> dic
     if not latest:
         return state
     merged = dict(state)
-    for key in ("application_history", "application_queue", "application_automation", "application_settings"):
+    for key in ("application_history", "application_queue", "application_automation", "application_settings", "current_run", "last_run"):
         if key in latest:
             merged[key] = latest[key]
     return merged
 
 
-def _is_auto_apply_resume_message(message: str) -> bool:
+def _classify_chat_turn_intent(message: str, state: dict, config_data: dict | None) -> str:
+    llm_intent = _llm_chat_turn_intent(message, state, config_data)
+    if llm_intent:
+        return llm_intent
+    return _fallback_chat_turn_intent(message, state)
+
+
+def _llm_chat_turn_intent(message: str, state: dict, config_data: dict | None) -> str:
+    config = LLMConfig.from_mapping(config_data)
+    if not config.usable():
+        return ""
+    automation = state.get("application_automation") or {}
+    context = {
+        "user_message": message,
+        "has_application_queue": bool(state.get("application_queue")),
+        "application_queue_count": len(state.get("application_queue", [])),
+        "application_history_count": len(state.get("application_history", [])),
+        "application_status": automation.get("status") or "",
+        "current_run": state.get("current_run", {}),
+        "last_run": state.get("last_run", {}),
+        "preferences_ready": _preferences_ready_for_search(state),
+        "current_preferences": state.get("preferences", {}),
+        "recent_messages": [
+            item
+            for item in state.get("messages", [])
+            if item.get("role") in {"user", "assistant"}
+        ][-8:],
+    }
+    prompt = (
+        "请判断用户这一轮话在求职 Agent 中的意图。只返回 JSON。\n"
+        "可选 intent：\n"
+        "- resume_auto_apply：用户想继续/恢复/加速当前自动投递队列，或表达还要继续投递现有队列。\n"
+        "- search_more_jobs：用户想重新找一批、再来几个新岗位、换条件继续筛选，或者当前队列为空但用户想继续投递。\n"
+        "- update_preferences：用户在修改城市、薪资、岗位类型、行业、关键词等求职偏好。\n"
+        "- status_or_question：用户在问状态、投了哪些、为什么、刚才说了什么、解释某个岗位等。\n"
+        "- normal_chat：普通聊天或无明确求职执行意图。\n"
+        "如果用户语义模糊，优先根据上下文判断，不要依赖固定关键词。\n"
+        "返回格式：{\"intent\":\"...\",\"reason\":\"...\"}\n\n"
+        f"上下文：{json.dumps(context, ensure_ascii=False)}"
+    )
+    try:
+        raw = OpenAICompatibleLLM(config).chat(
+            [{"role": "user", "content": prompt}],
+            system_prompt="你是求职 Agent 的路由器，只做意图分类，不执行招聘动作。",
+        )
+        decision = _extract_json_object(raw)
+    except LLMTimeoutError:
+        raise
+    except (LLMError, ValueError, KeyError, IndexError, json.JSONDecodeError):
+        return ""
+    intent = str(decision.get("intent") or "").strip().lower()
+    if intent in {"resume_auto_apply", "search_more_jobs", "update_preferences", "status_or_question", "normal_chat"}:
+        return intent
+    return ""
+
+
+def _raise_llm_timeout(session_id: str, state: dict, user_message: str, exc: LLMTimeoutError) -> None:
+    state = _reset_turn_outputs(state)
+    _ensure_session_alias_from_message(state, user_message)
+    state = merge_user_message(state, user_message)
+    message = f"模型响应超时：{exc}"
+    state["assistant_message"] = message
+    state["messages"].append({"role": "assistant", "content": message})
+    _save_session(session_id, state)
+    raise HTTPException(status_code=504, detail=message) from exc
+
+
+def _fallback_chat_turn_intent(message: str, state: dict) -> str:
     compact = "".join(str(message or "").split()).lower()
-    if "投递" not in compact:
-        return False
-    return any(token in compact for token in ("继续", "恢复", "接着", "开始", "重试"))
+    if "投递" in compact and any(token in compact for token in ("继续", "恢复", "接着", "重试")):
+        return "resume_auto_apply"
+    if any(token in compact for token in ("再来几个", "重新搜索", "再搜", "换一批")):
+        return "search_more_jobs" if _preferences_ready_for_search(state) else "normal_chat"
+    return ""
 
 
-def _resume_auto_apply_turn(session_id: str, state: dict, message: str, dry_run: bool) -> dict | None:
+def _resume_auto_apply_turn(session_id: str, state: dict, message: str) -> dict | None:
     automation = state.get("application_automation") or {}
     queue = list(state.get("application_queue", []))
     settings = _application_settings(state)
-    attempted = len(state.get("application_history", []))
     if not queue and automation.get("status") not in {"completed", "verification_required", "cooling", "queued", "running"}:
+        return None
+    if not queue and _preferences_ready_for_search(state):
         return None
 
     state = _reset_turn_outputs(state)
     _ensure_session_alias_from_message(state, message)
     state = merge_user_message(state, message)
-    state["dry_run"] = dry_run
 
     if queue:
         automation.update(
@@ -587,14 +813,12 @@ def _resume_auto_apply_turn(session_id: str, state: dict, message: str, dry_run:
                 "cooling_until": "",
                 "batch_size": settings["batch_size"],
                 "cooldown_seconds": settings["cooldown_seconds"],
-                "total_limit": settings["total_limit"],
             }
         )
         state["application_automation"] = automation
         assistant_message = (
             f"已继续自动投递队列，剩余 {len(queue)} 个岗位；"
-            f"本轮最多投递 {settings['total_limit']} 个，每批 {settings['batch_size']} 个，"
-            f"批次间隔 {settings['cooldown_seconds'] // 60} 分钟。"
+            f"每批 {settings['batch_size']} 个，批次间隔 {settings['cooldown_seconds'] // 60} 分钟。"
         )
         state["assistant_message"] = assistant_message
         state["messages"].append({"role": "assistant", "content": assistant_message})
@@ -602,13 +826,7 @@ def _resume_auto_apply_turn(session_id: str, state: dict, message: str, dry_run:
         _ensure_auto_apply_worker(session_id)
         return _session(session_id)
 
-    if attempted >= settings["total_limit"]:
-        assistant_message = (
-            f"本轮总投递上限 {settings['total_limit']} 个已经完成，当前没有待投递队列。"
-            "如果还要继续，请先在右侧把“总上限”调大，再发送继续投递。"
-        )
-    else:
-        assistant_message = "当前自动投递队列已经为空。需要继续投递时，请先重新筛选一批岗位。"
+    assistant_message = "当前自动投递队列已经为空。需要继续投递时，我会根据你的偏好重新筛选一批岗位。"
     automation.update({"status": "completed", "queued_count": 0, "cooling_until": ""})
     state["application_automation"] = automation
     state["assistant_message"] = assistant_message
@@ -617,43 +835,100 @@ def _resume_auto_apply_turn(session_id: str, state: dict, message: str, dry_run:
     return state
 
 
-def _enqueue_auto_applications(session_id: str, state: dict) -> None:
+def _can_force_next_auto_apply_search(state: dict) -> bool:
+    if state.get("application_queue"):
+        return False
+    return _preferences_ready_for_search(state)
+
+
+def _preferences_ready_for_search(state: dict) -> bool:
+    try:
+        prefs = JobPreferences(**state.get("preferences", {}))
+    except TypeError:
+        return False
+    return not missing_preference_fields(prefs)
+
+
+def _enqueue_auto_applications(session_id: str, state: dict) -> dict[str, int]:
     settings = _application_settings(state)
-    history_ids = {str(item.get("job_id")) for item in state.get("application_history", []) if item.get("job_id")}
+    history = list(state.get("application_history", []))
+    successful_ids = {
+        str(item.get("job_id"))
+        for item in history
+        if item.get("job_id") and item.get("status") in SUCCESSFUL_APPLICATION_STATUSES
+    }
+    failed_ids = {
+        str(item.get("job_id"))
+        for item in history
+        if item.get("job_id") and item.get("status") not in SUCCESSFUL_APPLICATION_STATUSES
+    }
     queued = {
         str(item.get("job_id")): item
         for item in state.get("application_queue", [])
-        if item.get("job_id") and item.get("job_id") not in history_ids
+        if item.get("job_id") and item.get("job_id") not in successful_ids
     }
+    previous_queue_ids = set(queued)
+    candidate_ids: set[str] = set()
     for job in state.get("jobs", []):
         job_id = str(job.get("job_id") or "")
-        if job_id and job.get("url") and job_id not in history_ids:
+        if not job_id or not job.get("url"):
+            continue
+        candidate_ids.add(job_id)
+        if job_id not in successful_ids:
             queued.setdefault(job_id, job)
-    remaining_limit = max(0, settings["total_limit"] - len(state.get("application_history", [])))
-    state["application_queue"] = list(queued.values())[:remaining_limit]
+    state["application_queue"] = list(queued.values())
     state["application_settings"] = settings
+    stats = {
+        "searched_count": len(candidate_ids),
+        "queued_count": len(state["application_queue"]),
+        "added_count": len(set(queued) - previous_queue_ids),
+        "skipped_success_count": len(candidate_ids & successful_ids),
+        "retry_failed_count": len(candidate_ids & failed_ids - successful_ids),
+    }
     automation = state.get("application_automation") or {}
     automation.update(
         {
             "status": "queued" if state["application_queue"] else "completed",
             "batch_size": settings["batch_size"],
             "cooldown_seconds": settings["cooldown_seconds"],
-            "total_limit": settings["total_limit"],
             "queued_count": len(state["application_queue"]),
             "last_error": "",
+            "last_enqueue": stats,
         }
     )
     state["application_automation"] = automation
+    if candidate_ids:
+        state["assistant_message"] = _enqueue_summary_message(stats, settings)
+        messages = state.setdefault("messages", [])
+        if messages and messages[-1].get("role") == "assistant":
+            messages[-1]["content"] = state["assistant_message"]
+        else:
+            messages.append({"role": "assistant", "content": state["assistant_message"]})
     _save_session(session_id, state)
     if state["application_queue"]:
         _ensure_auto_apply_worker(session_id)
+    return stats
+
+
+def _enqueue_summary_message(stats: dict[str, int], settings: dict[str, int]) -> str:
+    cooldown_minutes = settings["cooldown_seconds"] // 60
+    cooldown_text = "不休息" if cooldown_minutes == 0 else f"批次间隔 {cooldown_minutes} 分钟"
+    parts = [
+        f"已完成智联筛选，读取到 {stats['searched_count']} 个岗位。",
+        f"本轮新增入队 {stats['added_count']} 个，当前队列共 {stats['queued_count']} 个；",
+        f"每批投递 {settings['batch_size']} 个，{cooldown_text}。",
+    ]
+    if stats["skipped_success_count"]:
+        parts.append(f"已成功投递过的 {stats['skipped_success_count']} 个岗位已跳过。")
+    if stats["retry_failed_count"]:
+        parts.append(f"之前失败过的 {stats['retry_failed_count']} 个岗位会重新尝试，不会因为失败历史被跳过。")
+    return "".join(parts)
 
 
 def _application_settings(state: dict) -> dict[str, int]:
     stored = state.get("application_settings") or {}
     return {
         "batch_size": max(1, min(10, int(stored.get("batch_size") or AUTO_APPLY_BATCH_SIZE))),
-        "total_limit": max(1, min(100, int(stored.get("total_limit") or AUTO_APPLY_TOTAL_LIMIT))),
         "cooldown_seconds": max(0, min(7200, int(stored.get("cooldown_seconds", AUTO_APPLY_COOLDOWN_SECONDS)))),
     }
 
@@ -694,7 +969,23 @@ def _security_verification_error(message: str) -> bool:
     return "安全验证" in message or "确认您是真人" in message or "Security Verification" in message
 
 
+def _browser_session_lost_error(message: str) -> bool:
+    markers = (
+        "浏览器页面已关闭",
+        "搜索页已关闭",
+        "搜索页已丢失",
+        "搜索结果页",
+        "没有保留的智联搜索结果页",
+        "TargetClosedError",
+        "Target page, context or browser has been closed",
+        "Browser has been closed",
+        "Context has been closed",
+    )
+    return any(marker in message for marker in markers)
+
+
 def _run_auto_apply_queue(session_id: str) -> None:
+    run_id = ""
     while True:
         _wait_for_chat_idle(session_id)
         state = runtime_store.load_session(session_id)
@@ -702,32 +993,40 @@ def _run_auto_apply_queue(session_id: str) -> None:
             return
         settings = _application_settings(state)
         queue = list(state.get("application_queue", []))
-        remaining_limit = max(0, settings["total_limit"] - len(state.get("application_history", [])))
-        queue = queue[:remaining_limit]
         state["application_queue"] = queue
+        automation = state.get("application_automation") or {}
+        if automation.get("status") == "paused":
+            return
         if not queue:
-            automation = state.get("application_automation") or {}
             automation.update({"status": "completed", "queued_count": 0, "cooling_until": ""})
             state["application_automation"] = automation
             _save_session(session_id, state)
+            if run_id:
+                _finish_current_run(session_id, run_id, "completed", "自动投递队列已完成")
             return
 
-        automation = state.get("application_automation") or {}
+        if not run_id:
+            run_id = _start_current_run(session_id, state, "auto_apply", "preparing_batch")
+            state = runtime_store.load_session(session_id) or state
+            automation = state.get("application_automation") or {}
+        if _pause_auto_apply_if_cancelled(session_id, run_id):
+            return
         cooling_until = _parse_datetime(automation.get("cooling_until"))
         if cooling_until and cooling_until > datetime.now(UTC):
             automation.update({"status": "cooling", "queued_count": len(queue)})
             state["application_automation"] = automation
             _save_session(session_id, state)
+            _update_current_run(session_id, run_id, "cooling")
             _wait_for_automation_cooldown(session_id)
             continue
 
         batch = queue[:settings["batch_size"]]
+        _update_current_run(session_id, run_id, "applying_batch")
         automation.update(
             {
                 "status": "running",
                 "batch_size": settings["batch_size"],
                 "cooldown_seconds": settings["cooldown_seconds"],
-                "total_limit": settings["total_limit"],
                 "queued_count": len(queue),
                 "cooling_until": "",
             }
@@ -736,10 +1035,12 @@ def _run_auto_apply_queue(session_id: str) -> None:
         _save_session(session_id, state)
         for job_data in batch:
             _wait_for_chat_idle(session_id)
+            if _pause_auto_apply_if_cancelled(session_id, run_id):
+                return
             job = _zhilian_job_from_dict(job_data)
             jd_error = ""
             try:
-                plan = apply_zhilian_job(job, confirm=True, dry_run=False, session_id=session_id)
+                plan = apply_zhilian_job(job, confirm=True, session_id=session_id)
                 record = {
                     **asdict(plan),
                     "location": job.location,
@@ -752,7 +1053,8 @@ def _run_auto_apply_queue(session_id: str) -> None:
                     "attempted_at": datetime.now(UTC).isoformat(),
                 }
             except Exception as exc:
-                if _security_verification_error(str(exc)):
+                error_message = str(exc)
+                if _security_verification_error(error_message):
                     latest = runtime_store.load_session(session_id)
                     if not latest:
                         return
@@ -767,6 +1069,25 @@ def _run_auto_apply_queue(session_id: str) -> None:
                     )
                     latest["application_automation"] = latest_automation
                     _save_session(session_id, latest)
+                    _finish_current_run(session_id, run_id, "failed", error_message)
+                    return
+                if _browser_session_lost_error(error_message):
+                    latest = runtime_store.load_session(session_id)
+                    if not latest:
+                        return
+                    latest_automation = latest.get("application_automation") or {}
+                    latest_automation.update(
+                        {
+                            "status": "browser_closed",
+                            "queued_count": len(latest.get("application_queue", [])),
+                            "last_error": error_message
+                            or "智联浏览器或搜索页已关闭，请重新检查登录并搜索岗位后再继续投递。",
+                            "cooling_until": "",
+                        }
+                    )
+                    latest["application_automation"] = latest_automation
+                    _save_session(session_id, latest)
+                    _finish_current_run(session_id, run_id, "failed", latest_automation["last_error"])
                     return
                 record = {
                     "job_id": job.job_id,
@@ -816,8 +1137,7 @@ def _run_auto_apply_queue(session_id: str) -> None:
             return
         remaining = latest.get("application_queue", [])
         latest_settings = _application_settings(latest)
-        remaining_limit = max(0, latest_settings["total_limit"] - len(latest.get("application_history", [])))
-        remaining = list(remaining)[:remaining_limit]
+        remaining = list(remaining)
         latest["application_queue"] = remaining
         latest_automation = latest.get("application_automation") or {}
         if remaining:
@@ -828,25 +1148,52 @@ def _run_auto_apply_queue(session_id: str) -> None:
                     "status": "cooling",
                     "batch_size": latest_settings["batch_size"],
                     "cooldown_seconds": cooldown_seconds,
-                    "total_limit": latest_settings["total_limit"],
                     "queued_count": len(remaining),
                     "cooling_until": cooling_until.isoformat(),
                 }
             )
             latest["application_automation"] = latest_automation
             _save_session(session_id, latest)
+            if _pause_auto_apply_if_cancelled(session_id, run_id):
+                return
             _wait_for_automation_cooldown(session_id)
             continue
         latest_automation.update({"status": "completed", "queued_count": 0, "cooling_until": ""})
         latest["application_automation"] = latest_automation
         _save_session(session_id, latest)
+        _finish_current_run(session_id, run_id, "completed", "自动投递队列已完成")
         return
+
+
+def _pause_auto_apply_if_cancelled(session_id: str, run_id: str) -> bool:
+    if not _run_cancel_requested(session_id, run_id):
+        return False
+    latest = runtime_store.load_session(session_id)
+    if not latest:
+        return True
+    automation = latest.get("application_automation") or {}
+    automation.update(
+        {
+            "status": "paused",
+            "queued_count": len(latest.get("application_queue", [])),
+            "cooling_until": "",
+            "pause_reason": "用户暂停当前操作",
+            "paused_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    latest["application_automation"] = automation
+    _save_session(session_id, latest)
+    _finish_current_run(session_id, run_id, "cancelled", "用户暂停了自动投递任务")
+    return True
 
 
 def _wait_for_automation_cooldown(session_id: str) -> None:
     while True:
         state = runtime_store.load_session(session_id)
         if not state:
+            return
+        automation = state.get("application_automation") or {}
+        if automation.get("status") == "paused":
             return
         cooling_until = _parse_datetime((state.get("application_automation") or {}).get("cooling_until"))
         if not cooling_until:
@@ -877,12 +1224,13 @@ def _ensure_session_alias_from_message(state: dict, message: str) -> None:
 
 def _application_status_payload(state: dict) -> dict:
     history = list(state.get("application_history", []))
-    successful = [item for item in history if item.get("status") in {"submitted", "already_submitted"}]
+    successful = [item for item in history if item.get("status") in SUCCESSFUL_APPLICATION_STATUSES]
     return {
         "total_applied": len(successful),
         "history": successful,
         "attempted_count": len(history),
         "automation": state.get("application_automation") or {"status": "idle", "queued_count": 0},
+        "current_run": state.get("current_run", {}),
         "settings": {
             **_application_settings(state),
             "cooldown_minutes": _application_settings(state)["cooldown_seconds"] // 60,
@@ -929,7 +1277,6 @@ def _agent_response(session_id: str, state: dict, include_messages: bool = False
         "jobs": state.get("jobs", []),
         "application_plans": state.get("application_plans", []),
         "events": state.get("events", []),
-        "dry_run": state.get("dry_run", True),
         "framework": "LangGraph" if job_agent.graph else "LangGraph-compatible fallback",
         "llm_runtime": state.get("llm_runtime", {}),
         "zhilian_login": _zhilian_login_from_state(state),

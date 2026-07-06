@@ -6,7 +6,7 @@ import re
 from typing import Any, TypedDict
 
 from .models import JobPreferences, ResumeProfile, ZhilianJob
-from .llm import LLMConfig, LLMError, OpenAICompatibleLLM
+from .llm import LLMConfig, LLMError, LLMTimeoutError, OpenAICompatibleLLM
 from .prompts import JOB_AGENT_PLANNER_PROMPT, JOB_AGENT_SYSTEM_PROMPT, build_agent_planner_prompt, build_agent_reply_prompt
 from .zhilian_tools import (
     apply_zhilian_job,
@@ -36,7 +36,6 @@ class JobAgentState(TypedDict, total=False):
     application_plans: list[dict[str, Any]]
     selected_job_ids: list[str]
     confirm_apply: bool
-    dry_run: bool
     assistant_message: str
     events: list[str]
     llm_config: dict[str, Any]
@@ -53,6 +52,9 @@ class JobAgentState(TypedDict, total=False):
     application_queue: list[dict[str, Any]]
     application_automation: dict[str, Any]
     application_settings: dict[str, Any]
+    current_run: dict[str, Any]
+    last_run: dict[str, Any]
+    force_zhilian_search: bool
 
 
 class LangGraphJobAgent:
@@ -127,6 +129,8 @@ class LangGraphJobAgent:
         }
 
     def _route_after_preferences(self, state: JobAgentState) -> str:
+        if state.get("force_zhilian_search"):
+            return "search_zhilian"
         if state.get("turn_action") == "reply":
             return "reply"
         decision = state.get("preference_decision") or {}
@@ -150,7 +154,6 @@ class LangGraphJobAgent:
             prefs,
             resume=resume,
             limit=20,
-            dry_run=state.get("dry_run", True),
             session_id=state.get("session_id", "default"),
         )
         events = [*state.get("events", []), "tool:search_zhilian_jobs", f"tool:zhilian_keyword:{zhilian_search_keyword(prefs)}"]
@@ -166,7 +169,6 @@ class LangGraphJobAgent:
             apply_zhilian_job(
                 job,
                 confirm=state.get("confirm_apply", False),
-                dry_run=state.get("dry_run", True),
                 session_id=state.get("session_id", "default"),
             )
             for job in jobs[:3]
@@ -185,7 +187,7 @@ class LangGraphJobAgent:
             search_count=len(state.get("jobs", [])),
         )
         config = LLMConfig.from_mapping(state.get("llm_config"))
-        if "tool:search_zhilian_jobs" in state.get("events", []) and not state.get("dry_run", True):
+        if "tool:search_zhilian_jobs" in state.get("events", []):
             message = _grounded_search_reply(state.get("jobs", []), state.get("application_settings", {}))
             messages = [*state.get("messages", []), {"role": "assistant", "content": message}]
             runtime = config.redacted() if config.usable() else {"provider": "zhilian", "model": "live-results"}
@@ -211,6 +213,7 @@ class LangGraphJobAgent:
                     [*recent_messages, context_message],
                     system_prompt=JOB_AGENT_SYSTEM_PROMPT,
                 )
+                message = _guard_ungrounded_job_reply(message, state)
                 messages = [*state.get("messages", []), {"role": "assistant", "content": message}]
                 return {
                     **state,
@@ -219,6 +222,8 @@ class LangGraphJobAgent:
                     "llm_runtime": {**config.redacted(), "active": True},
                     "events": [*state.get("events", []), f"llm:{config.provider}/{config.model}"],
                 }
+            except LLMTimeoutError:
+                raise
             except (LLMError, ValueError, KeyError, IndexError) as exc:
                 return {
                     **state,
@@ -243,7 +248,6 @@ class LangGraphJobAgent:
             "application_plans": state.get("application_plans", []),
             "selected_job_ids": state.get("selected_job_ids", []),
             "confirm_apply": state.get("confirm_apply", False),
-            "dry_run": state.get("dry_run", True),
             "events": state.get("events", []),
             "llm_config": state.get("llm_config", {}),
             "llm_runtime": state.get("llm_runtime", {}),
@@ -259,6 +263,9 @@ class LangGraphJobAgent:
             "application_queue": state.get("application_queue", []),
             "application_automation": state.get("application_automation", {}),
             "application_settings": state.get("application_settings", {}),
+            "current_run": state.get("current_run", {}),
+            "last_run": state.get("last_run", {}),
+            "force_zhilian_search": bool(state.get("force_zhilian_search")),
         }
 
 
@@ -270,13 +277,14 @@ def initial_agent_state() -> JobAgentState:
         "application_plans": [],
         "selected_job_ids": [],
         "confirm_apply": False,
-        "dry_run": True,
         "events": [],
         "session_id": "default",
         "application_history": [],
         "application_queue": [],
         "application_automation": {},
         "application_settings": {},
+        "current_run": {},
+        "last_run": {},
     }
 
 
@@ -349,6 +357,8 @@ def _llm_preference_decision(state: JobAgentState, prefs: JobPreferences) -> dic
             system_prompt=JOB_AGENT_PLANNER_PROMPT,
         )
         decision = _extract_json_object(raw)
+    except LLMTimeoutError:
+        raise
     except (LLMError, ValueError, KeyError, IndexError, json.JSONDecodeError):
         return {}
     return {
@@ -611,26 +621,56 @@ def _tool_context(state: JobAgentState) -> str:
             "application_history": state.get("application_history", []),
             "application_automation": state.get("application_automation", {}),
             "application_queue_count": len(state.get("application_queue", [])),
+            "current_run": state.get("current_run", {}),
+            "last_run": state.get("last_run", {}),
         },
         ensure_ascii=False,
     )
 
 
-def _application_settings_summary(settings: dict[str, Any] | None) -> tuple[int, int, int]:
+def _application_settings_summary(settings: dict[str, Any] | None) -> tuple[int, int]:
     settings = settings or {}
     batch_size = max(1, min(10, int(settings.get("batch_size") or 5)))
-    total_limit = max(1, min(100, int(settings.get("total_limit") or 20)))
     cooldown_seconds = max(0, min(7200, int(settings.get("cooldown_seconds", 300))))
-    return batch_size, total_limit, cooldown_seconds // 60
+    return batch_size, cooldown_seconds // 60
 
 
 def _grounded_search_reply(jobs: list[dict[str, Any]], settings: dict[str, Any] | None = None) -> str:
     if not jobs:
         return "智联本次搜索没有返回岗位。你可以调整城市、薪资或岗位方向后重新搜索。"
-    batch_size, total_limit, cooldown_minutes = _application_settings_summary(settings)
+    batch_size, cooldown_minutes = _application_settings_summary(settings)
     cooldown_text = "不休息" if cooldown_minutes == 0 else f"间隔 {cooldown_minutes} 分钟"
     return (
         f"已完成智联筛选，读取到 {len(jobs)} 个岗位并加入自动投递队列。"
-        f"本轮最多投递 {total_limit} 个，每批投递 {batch_size} 个，批次{cooldown_text}；"
+        f"每批投递 {batch_size} 个，批次{cooldown_text}；"
         "已尝试过的岗位不会重复投递。"
     )
+
+
+def _guard_ungrounded_job_reply(message: str, state: JobAgentState) -> str:
+    """Block fresh job lists that were not backed by the current tool result."""
+    if state.get("jobs"):
+        return message
+    normalized = re.sub(r"\s+", "", str(message or ""))
+    fresh_result_markers = (
+        "已搜索到以下",
+        "搜索到以下",
+        "为你找到以下",
+        "找到以下岗位",
+        "重新搜索已完成",
+        "已重新搜索",
+        "工具返回0",
+        "工具返回 0",
+        "返回0个结果",
+        "返回 0 个结果",
+        "请回复编号",
+        "确认要投递的岗位",
+        "岗位标题|公司|地点|薪资",
+    )
+    claims_job_count = bool(re.search(r"(?:搜索到|找到|筛选出|返回)(?:了)?\d+个岗位", normalized))
+    if claims_job_count or any(marker in normalized for marker in fresh_result_markers):
+        return (
+            "本轮没有从招聘平台工具读取到真实岗位，因此我不会生成公司或职位名单。"
+            "请重新发起搜索；如果城市不在快捷列表中，我会先在“其他国内外地区”输入并确认城市后再读取结果。"
+        )
+    return message

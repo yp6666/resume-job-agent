@@ -10,7 +10,6 @@ const state = {
   sessionId: localStorage.getItem(SESSION_KEY) || "",
   sessionSelectMode: false,
   sessionsExpanded: false,
-  dryRun: false,
   progressTimer: null,
   globalLlmConfig: {},
   preflight: {
@@ -23,6 +22,7 @@ const state = {
   loginPollTimer: null,
   applicationPollTimer: null,
   automationSettingsDirty: false,
+  pausingRun: false,
   workflow: {
     resume: false,
     requirements: false,
@@ -39,6 +39,7 @@ const els = {
   chatForm: document.querySelector("#chatForm"),
   agentMessage: document.querySelector("#agentMessage"),
   agentChat: document.querySelector("#agentChat"),
+  pauseRun: document.querySelector("#pauseRun"),
   resumePdf: document.querySelector("#resumePdf"),
   resumeStatus: document.querySelector("#resumeStatus"),
   resumeSkills: document.querySelector("#resumeSkills"),
@@ -53,7 +54,6 @@ const els = {
   applicationBreakdown: document.querySelector("#applicationBreakdown"),
   automationSettingsForm: document.querySelector("#automationSettingsForm"),
   automationBatchSize: document.querySelector("#automationBatchSize"),
-  automationTotalLimit: document.querySelector("#automationTotalLimit"),
   automationCooldownMinutes: document.querySelector("#automationCooldownMinutes"),
   automationSettingsSave: document.querySelector("#automationSettingsSave"),
   automationSettingsStatus: document.querySelector("#automationSettingsStatus"),
@@ -130,6 +130,18 @@ function setBusy(busy) {
   els.toggleSelectAllSessions.disabled = busy || !state.sessionSelectMode || !state.sessions.length;
   els.deleteSelectedSessions.disabled = busy || !state.selectedSessions.size;
   els.agentChat.textContent = busy ? "处理中" : "发送";
+  updatePauseButton();
+}
+
+function updatePauseButton(applicationStatus = null) {
+  if (!els.pauseRun) return;
+  const status = applicationStatus || state.lastApplicationStatus || {};
+  const automation = status.automation || {};
+  const activeAutomation = ["queued", "running", "cooling"].includes(automation.status || "");
+  const show = state.busy || activeAutomation || state.pausingRun;
+  els.pauseRun.hidden = !show;
+  els.pauseRun.disabled = state.pausingRun;
+  els.pauseRun.textContent = state.pausingRun ? "暂停中" : "暂停当前操作";
 }
 
 async function postJson(url, data, options = {}) {
@@ -548,10 +560,9 @@ function updateComposerGate() {
     return;
   }
   const batchSize = Number(els.automationBatchSize?.value || 5);
-  const totalLimit = Number(els.automationTotalLimit?.value || 20);
   const cooldownMinutes = Number(els.automationCooldownMinutes?.value || 5);
   const cooldownText = cooldownMinutes === 0 ? "不休息" : `休息 ${cooldownMinutes} 分钟`;
-  els.composerGate.textContent = `会按简历方向自动筛选并投递：每批 ${batchSize} 个，总上限 ${totalLimit} 个，批次${cooldownText}，已尝试岗位不会重复。`;
+  els.composerGate.textContent = `会按简历方向自动筛选并投递：每批 ${batchSize} 个，批次${cooldownText}，已尝试岗位不会重复。`;
 }
 
 async function openZhilianLogin() {
@@ -743,15 +754,18 @@ function clearRunProgressTimer() {
 
 function renderApplicationStatus(payload = {}) {
   if (!els.applicationTotal) return;
+  state.lastApplicationStatus = payload;
   const automation = payload.automation || {};
-  const settings = payload.settings || { batch_size: 5, total_limit: 20, cooldown_minutes: 5 };
+  const settings = payload.settings || { batch_size: 5, cooldown_minutes: 5 };
   const history = payload.history || [];
   const status = automation.status || "idle";
   const labels = {
     idle: "尚未开始",
     queued: "等待执行",
     running: "正在执行",
+    paused: "已暂停",
     verification_required: "等待安全验证",
+    browser_closed: "浏览器已关闭",
     cooling: "批次休息中",
     completed: "本轮已完成",
   };
@@ -763,15 +777,20 @@ function renderApplicationStatus(payload = {}) {
     els.automationMeta.textContent = `${Math.floor(seconds / 60)}分${seconds % 60}秒后继续，队列剩余 ${automation.queued_count || 0} 个`;
   } else if (status === "running" || status === "queued") {
     els.automationMeta.textContent = `队列剩余 ${automation.queued_count || 0} 个，每批 ${settings.batch_size} 个`;
+  } else if (status === "paused") {
+    els.automationMeta.textContent = automation.pause_reason || `已暂停，队列剩余 ${automation.queued_count || 0} 个`;
   } else if (status === "verification_required") {
     els.automationMeta.textContent = automation.last_error || "请在弹出的智联窗口完成真人验证后再继续。";
+  } else if (status === "browser_closed") {
+    els.automationMeta.textContent = automation.last_error || "智联浏览器或搜索页已关闭，请重新检查登录并搜索岗位后再继续。";
   } else if (status === "completed") {
-    els.automationMeta.textContent = `已尝试 ${payload.attempted_count || 0} 个岗位`;
+    els.automationMeta.textContent = `已真实投递 ${payload.total_applied || history.length || 0} 个岗位`;
   } else {
     els.automationMeta.textContent = "完成搜索后自动启动";
   }
   renderAutomationSettings(settings);
   renderApplicationStats(payload, history);
+  updatePauseButton(payload);
   els.applicationHistory.innerHTML = history.length
     ? [...history].reverse().map((item) => `
         <article class="application-entry">
@@ -788,28 +807,20 @@ function renderApplicationStatus(payload = {}) {
 function renderAutomationSettings(settings = {}) {
   if (!els.automationSettingsForm || state.automationSettingsDirty) return;
   const batchSize = settings.batch_size ?? 5;
-  const totalLimit = settings.total_limit ?? 20;
   const cooldownMinutes = settings.cooldown_minutes ?? 5;
   els.automationBatchSize.value = String(batchSize);
-  els.automationTotalLimit.value = String(totalLimit);
   els.automationCooldownMinutes.value = String(cooldownMinutes);
   els.automationSettingsStatus.textContent = "已保存";
   if (els.composerGate) {
     const cooldownText = Number(cooldownMinutes) === 0 ? "不休息" : `休息 ${cooldownMinutes} 分钟`;
-    els.composerGate.textContent = `筛选完成后会自动投递；每批 ${batchSize} 个，总上限 ${totalLimit} 个，批次${cooldownText}，岗位不会重复。`;
+    els.composerGate.textContent = `筛选完成后会自动投递；每批 ${batchSize} 个，批次${cooldownText}，岗位不会重复。`;
   }
 }
 
 async function saveAutomationSettings() {
   if (!state.sessionId || !els.automationSettingsForm.reportValidity()) return;
   const batchSize = Number(els.automationBatchSize.value);
-  const totalLimit = Number(els.automationTotalLimit.value);
   const cooldownMinutes = Number(els.automationCooldownMinutes.value);
-  if (batchSize > totalLimit) {
-    els.automationSettingsStatus.textContent = "每批不能超过总上限";
-    els.automationTotalLimit.focus();
-    return;
-  }
   els.automationSettingsSave.disabled = true;
   els.automationSettingsStatus.textContent = "保存中";
   try {
@@ -818,7 +829,6 @@ async function saveAutomationSettings() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         batch_size: batchSize,
-        total_limit: totalLimit,
         cooldown_minutes: cooldownMinutes,
       }),
     });
@@ -837,7 +847,7 @@ async function saveAutomationSettings() {
 function renderApplicationStats(payload, history) {
   if (!els.applicationAttempted) return;
   const automation = payload.automation || {};
-  els.applicationAttempted.textContent = String(payload.attempted_count || history.length || 0);
+  els.applicationAttempted.textContent = String(payload.total_applied || history.length || 0);
   els.applicationQueued.textContent = String(automation.queued_count || 0);
   const salaryStats = summarizeSalaryCoverage(history);
   els.applicationSalaryRange.textContent = salaryStats.label;
@@ -932,6 +942,28 @@ async function loadApplicationStatus() {
   }
 }
 
+async function pauseCurrentRun() {
+  if (!state.sessionId || state.pausingRun) return;
+  state.pausingRun = true;
+  updatePauseButton();
+  try {
+    const response = await fetch(`/agent/run-control/${encodeURIComponent(state.sessionId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "pause_current_run" }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || "暂停当前操作失败。");
+    await loadApplicationStatus();
+    if (payload.message) els.composerGate.textContent = payload.message;
+  } catch (error) {
+    appendNotice(error.message || "暂停当前操作失败。", "error");
+  } finally {
+    state.pausingRun = false;
+    updatePauseButton();
+  }
+}
+
 async function sendMessage(message) {
   if (!isLlmConfigured()) {
     appendConfigRequired();
@@ -952,9 +984,8 @@ async function sendMessage(message) {
     const result = await postJson("/agent/chat", {
       session_id: state.sessionId,
       message,
-      dry_run: state.dryRun,
       llm_config: requestLlmConfig(),
-    }, { timeoutMs: 90000 });
+    }, { timeoutMs: 180000 });
     finishRunProgress(result);
     await appendAssistantMessage(result);
     await loadApplicationStatus();
@@ -992,6 +1023,10 @@ els.automationSettingsForm?.addEventListener("input", () => {
 els.automationSettingsForm?.addEventListener("submit", async (event) => {
   event.preventDefault();
   await saveAutomationSettings();
+});
+
+els.pauseRun?.addEventListener("click", async () => {
+  await pauseCurrentRun();
 });
 
 els.newSession.addEventListener("click", async () => {

@@ -193,7 +193,7 @@ def test_zhilian_security_verification_page_is_detected():
     assert zhilian_tools._is_security_verification_page(VerificationPage()) is True
 
 
-def test_preference_collection_does_not_invent_dry_run_jobs():
+def test_preference_collection_does_not_invent_jobs():
     agent = LangGraphJobAgent()
     state = initial_agent_state()
     state["resume_profile"] = asdict(
@@ -211,6 +211,79 @@ def test_preference_collection_does_not_invent_dry_run_jobs():
     assert result["preferences"]["salary_min"] == 5
     assert result["jobs"] == []
     assert "tool:search_zhilian_jobs" in result["events"]
+
+
+def test_unknown_city_is_selected_through_other_region_input(monkeypatch):
+    class FakeTrigger:
+        clicked = False
+
+        def click(self, timeout=0):
+            self.clicked = True
+
+    class FakeInput:
+        value = ""
+        pressed = ""
+
+        def click(self, timeout=0):
+            return None
+
+        def fill(self, value, timeout=0):
+            self.value = value
+
+        def press(self, key, timeout=0):
+            self.pressed = key
+
+    class FakePage:
+        def wait_for_selector(self, selector, state="visible", timeout=0):
+            return None
+
+        def wait_for_timeout(self, timeout):
+            return None
+
+        def wait_for_load_state(self, state, timeout=0):
+            return None
+
+    trigger = FakeTrigger()
+    city_input = FakeInput()
+    monkeypatch.setattr(zhilian_tools, "_city_filter_trigger", lambda page: trigger)
+    monkeypatch.setattr(zhilian_tools, "_other_city_input", lambda page: city_input)
+    monkeypatch.setattr(zhilian_tools, "_set_input_value_for_framework", lambda locator, value: None)
+    monkeypatch.setattr(zhilian_tools, "_click_city_suggestion", lambda page, city: True)
+
+    zhilian_tools._select_search_city(FakePage(), "合肥")
+
+    assert trigger.clicked is True
+    assert city_input.value == "合肥"
+
+
+def test_job_rows_from_wrong_city_are_rejected():
+    assert zhilian_tools._job_row_matches_city({"location": "合肥·高新区"}, "合肥") is True
+    assert zhilian_tools._job_row_matches_city({"location": "北京·朝阳"}, "合肥") is False
+
+
+def test_llm_cannot_invent_job_list_without_tool_jobs(monkeypatch):
+    def fake_chat(self, messages, system_prompt=""):
+        if "规划器" in system_prompt:
+            return (
+                '{"action":"reply","ready_to_search":false,"missing_fields":["城市"],'
+                '"preferences":{},"reason":"还缺城市"}'
+            )
+        return "已搜索到以下合肥岗位（共3个），请回复编号：1. 虚构公司｜AI实习生"
+
+    monkeypatch.setattr(OpenAICompatibleLLM, "chat", fake_chat)
+    state = merge_user_message(initial_agent_state(), "帮我找工作")
+    state["llm_config"] = {
+        "enabled": True,
+        "provider": "deepseek",
+        "base_url": "https://api.deepseek.com",
+        "api_key": "test-key",
+        "model": "deepseek-chat",
+    }
+
+    result = LangGraphJobAgent().invoke(state)
+
+    assert "虚构公司" not in result["assistant_message"]
+    assert "没有从招聘平台工具读取到真实岗位" in result["assistant_message"]
 
 
 def test_missing_preference_fields_are_actionable():
@@ -241,7 +314,7 @@ def test_daily_salary_is_structured_and_preserved_across_confirmations():
     assert "其他的没有偏好" in updated.extra_requirements
 
 
-def test_zhilian_apply_requires_confirmation():
+def test_zhilian_apply_requires_confirmation(monkeypatch):
     job = ZhilianJob(
         job_id="dry-zhilian-1",
         title="Python Agent 实习",
@@ -249,16 +322,29 @@ def test_zhilian_apply_requires_confirmation():
         location="上海",
         salary="5-8k",
     )
-    plan = apply_zhilian_job(job, confirm=False, dry_run=True)
+    plan = apply_zhilian_job(job, confirm=False)
     assert plan.status == "needs_confirmation"
     assert plan.requires_confirmation is True
 
-    confirmed = apply_zhilian_job(job, confirm=True, dry_run=True)
-    assert confirmed.status == "dry_run_ready"
+    monkeypatch.setattr(
+        zhilian_tools,
+        "_apply_zhilian_with_playwright",
+        lambda job, session_id="default": zhilian_tools.ApplicationPlan(
+            job_id=job.job_id,
+            title=job.title,
+            company=job.company,
+            url=job.url,
+            status="submitted",
+            reason="test",
+            requires_confirmation=False,
+        ),
+    )
+    confirmed = apply_zhilian_job(job, confirm=True)
+    assert confirmed.status == "submitted"
     assert confirmed.requires_confirmation is False
 
 
-def test_zhilian_search_dry_run_has_no_builtin_jobs():
+def test_zhilian_search_uses_live_browser_adapter(monkeypatch):
     prefs = JobPreferences(keywords=["python"], cities=["上海"], salary_min=5, salary_max=8)
     resume = ResumeProfile(
         name="Pengpeng",
@@ -266,8 +352,15 @@ def test_zhilian_search_dry_run_has_no_builtin_jobs():
         skills=["python", "fastapi", "rag"],
         projects=["LangGraph Agent"],
     )
-    jobs = search_zhilian_jobs(prefs, resume=resume, limit=2, dry_run=True)
+    calls = []
+    monkeypatch.setattr(
+        zhilian_tools,
+        "_search_zhilian_with_playwright",
+        lambda prefs, limit, session_id="default": calls.append((limit, session_id)) or [],
+    )
+    jobs = search_zhilian_jobs(prefs, resume=resume, limit=2, session_id="test-session")
     assert jobs == []
+    assert calls == [(2, "test-session")]
 
 
 def test_real_search_reply_uses_exact_tool_jobs_without_llm_rewrite(monkeypatch):
@@ -297,15 +390,13 @@ def test_real_search_reply_uses_exact_tool_jobs_without_llm_rewrite(monkeypatch)
     state["preferences"] = asdict(
         JobPreferences(keywords=["Python", "AI Agent"], cities=["成都"], salary_min=3.0, job_type="实习")
     )
-    state["application_settings"] = {"batch_size": 2, "total_limit": 9, "cooldown_seconds": 60}
-    state["dry_run"] = False
+    state["application_settings"] = {"batch_size": 2, "cooldown_seconds": 60}
     state = merge_user_message(state, "按这些条件搜索")
 
     result = LangGraphJobAgent().invoke(state)
 
     assert [job["job_id"] for job in result["jobs"]] == ["job-a", "job-b"]
     assert "读取到 2 个岗位并加入自动投递队列" in result["assistant_message"]
-    assert "本轮最多投递 9 个" in result["assistant_message"]
     assert "每批投递 2 个" in result["assistant_message"]
     assert "间隔 1 分钟" in result["assistant_message"]
     assert "AI应用实习生" not in result["assistant_message"]
@@ -653,7 +744,7 @@ def test_local_explicit_internship_survives_planner_overwrite(monkeypatch):
 
 def test_langgraph_reply_uses_configured_llm(monkeypatch):
     monkeypatch.setattr(OpenAICompatibleLLM, "chat", lambda self, messages, system_prompt="": "这是 LLM 生成的求职回复。")
-    state = merge_user_message(initial_agent_state(), "我想找上海 Python Agent 实习，薪资 5-8k")
+    state = merge_user_message(initial_agent_state(), "你好，请先介绍一下你能做什么")
     state["llm_config"] = {
         "enabled": True,
         "provider": "deepseek",
@@ -739,6 +830,75 @@ def test_status_question_falls_back_to_reply_when_planner_omits_action(monkeypat
     assert "tool:search_zhilian_jobs" not in result["events"]
 
 
+def test_force_zhilian_search_survives_defaults_and_overrides_planner_reply(monkeypatch):
+    from app.models import ZhilianJob
+
+    def planner_chat(self, messages, system_prompt=""):
+        if "规划器" in system_prompt:
+            return '{"action": "reply", "ready_to_search": true, "missing_fields": [], "preferences": {}, "reason": "模型误判为回复"}'
+        return "不应该走普通回复"
+
+    monkeypatch.setattr(OpenAICompatibleLLM, "chat", planner_chat)
+    monkeypatch.setattr(
+        "app.agent_graph.search_zhilian_jobs",
+        lambda *args, **kwargs: [
+            ZhilianJob(
+                job_id="job-force",
+                title="合肥算法实习生",
+                company="测试公司",
+                location="合肥",
+                salary="200元/天",
+                url="https://www.zhaopin.com/jobdetail/job-force.htm",
+            )
+        ],
+    )
+    state = initial_agent_state()
+    state["llm_config"] = {
+        "enabled": True,
+        "provider": "deepseek",
+        "base_url": "https://api.deepseek.com",
+        "api_key": "test-key",
+        "model": "deepseek-chat",
+    }
+    state["preferences"] = asdict(
+        JobPreferences(cities=["合肥"], daily_salary=100, salary_basis="daily", job_type="实习", keywords=["算法"])
+    )
+    state["force_zhilian_search"] = True
+    state = merge_user_message(state, "重新搜索开始投递")
+
+    result = LangGraphJobAgent().invoke(state)
+
+    assert "tool:search_zhilian_jobs" in result["events"]
+    assert result["jobs"][0]["job_id"] == "job-force"
+    assert "读取到 1 个岗位" in result["assistant_message"]
+
+
+def test_ungrounded_reply_cannot_claim_tool_returned_zero(monkeypatch):
+    def planner_chat(self, messages, system_prompt=""):
+        if "规划器" in system_prompt:
+            return '{"action": "reply", "ready_to_search": true, "missing_fields": [], "preferences": {}, "reason": "测试回复"}'
+        return "重新搜索已完成，工具返回 0 个结果。"
+
+    monkeypatch.setattr(OpenAICompatibleLLM, "chat", planner_chat)
+    state = initial_agent_state()
+    state["llm_config"] = {
+        "enabled": True,
+        "provider": "deepseek",
+        "base_url": "https://api.deepseek.com",
+        "api_key": "test-key",
+        "model": "deepseek-chat",
+    }
+    state["preferences"] = asdict(
+        JobPreferences(cities=["合肥"], daily_salary=100, salary_basis="daily", job_type="实习", keywords=["算法"])
+    )
+    state = merge_user_message(state, "重新搜索开始投递")
+
+    result = LangGraphJobAgent().invoke(state)
+
+    assert "tool:search_zhilian_jobs" not in result["events"]
+    assert "本轮没有从招聘平台工具读取到真实岗位" in result["assistant_message"]
+
+
 def test_langgraph_keeps_assistant_question_for_short_confirmation(monkeypatch):
     captured_messages = []
     replies = iter(["请确认是否按日薪200元换算。", "已收到确认，开始搜索。"])
@@ -750,7 +910,7 @@ def test_langgraph_keeps_assistant_question_for_short_confirmation(monkeypatch):
         return next(replies)
 
     monkeypatch.setattr(OpenAICompatibleLLM, "chat", capture_chat)
-    state = merge_user_message(initial_agent_state(), "成都 Python Agent 实习，日薪200")
+    state = merge_user_message(initial_agent_state(), "成都 Python Agent 实习")
     state["llm_config"] = {
         "enabled": True,
         "provider": "deepseek",
@@ -773,7 +933,7 @@ def test_langgraph_does_not_fallback_to_builtin_reply(monkeypatch):
         raise LLMError("invalid key")
 
     monkeypatch.setattr(OpenAICompatibleLLM, "chat", fail_chat)
-    state = merge_user_message(initial_agent_state(), "上海 Python Agent 实习 5-8k")
+    state = merge_user_message(initial_agent_state(), "你好")
     state["llm_config"] = {
         "enabled": True,
         "provider": "deepseek",

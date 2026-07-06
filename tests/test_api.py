@@ -65,7 +65,7 @@ def test_frontend_page_served():
     assert "你好，我可以读取你的简历" not in response.text
 
 
-def test_application_settings_are_persisted_and_trim_queue(monkeypatch):
+def test_application_settings_are_persisted_without_trimming_queue(monkeypatch):
     import app.api as api_module
     from app.agent_graph import initial_agent_state
 
@@ -79,16 +79,15 @@ def test_application_settings_are_persisted_and_trim_queue(monkeypatch):
 
     response = client.put(
         f"/agent/application-settings/{session_id}",
-        json={"batch_size": 2, "total_limit": 3, "cooldown_minutes": 1},
+        json={"batch_size": 2, "cooldown_minutes": 1},
     )
 
     assert response.status_code == 200
     payload = response.json()
     restored = api_module.runtime_store.load_session(session_id)
     assert payload["settings"]["batch_size"] == 2
-    assert payload["settings"]["total_limit"] == 3
     assert payload["settings"]["cooldown_minutes"] == 1
-    assert len(restored["application_queue"]) == 2
+    assert len(restored["application_queue"]) == 5
     assert restored["application_settings"]["cooldown_seconds"] == 60
     api_module.runtime_store.delete_session(session_id)
 
@@ -182,7 +181,6 @@ def test_agent_chat_requires_llm_configuration():
         json={
             "session_id": "test-api-agent",
             "message": "我想找上海 Python Agent 实习，薪资 5-8k，请搜索智联岗位",
-            "dry_run": True,
             "llm_config": {"enabled": True, "provider": "deepseek", "base_url": "", "api_key": "", "model": ""},
         },
     )
@@ -206,8 +204,7 @@ def test_agent_chat_uses_configured_llm_without_builtin_jobs(monkeypatch):
         "/agent/chat",
         json={
             "session_id": session_id,
-            "message": "上海 Python Agent 实习 5-8k",
-            "dry_run": True,
+            "message": "你好，请先介绍一下你能做什么",
             "llm_config": {
                 "enabled": True,
                 "provider": "deepseek",
@@ -226,7 +223,7 @@ def test_agent_chat_uses_configured_llm_without_builtin_jobs(monkeypatch):
 
     restored = client.get(f"/agent/session/{session_id}")
     assert restored.json()["zhilian_login"]["logged_in"] is True
-    assert restored.json()["alias"] == "上海"
+    assert restored.json()["alias"] == "你好"
     client.delete(f"/agent/session/{session_id}")
 
 
@@ -251,7 +248,6 @@ def test_agent_chat_does_not_reuse_previous_jobs(monkeypatch):
         json={
             "session_id": session_id,
             "message": "我再想想",
-            "dry_run": True,
             "llm_config": {
                 "enabled": True,
                 "provider": "deepseek",
@@ -293,6 +289,7 @@ def test_agent_chat_resume_auto_apply_uses_existing_queue(monkeypatch):
     _save_session(session_id, state)
     started = []
     monkeypatch.setattr(api_module, "_ensure_auto_apply_worker", lambda sid: started.append(sid))
+    monkeypatch.setattr(api_module, "_llm_chat_turn_intent", lambda message, state, config: "resume_auto_apply")
 
     def fail_invoke(state):
         raise AssertionError("继续投递不应该重新进入 LangGraph 搜索")
@@ -302,8 +299,7 @@ def test_agent_chat_resume_auto_apply_uses_existing_queue(monkeypatch):
         "/agent/chat",
         json={
             "session_id": session_id,
-            "message": "继续开始投递",
-            "dry_run": False,
+            "message": "我的意思你继续再投几个",
             "llm_config": {
                 "enabled": True,
                 "provider": "deepseek",
@@ -325,36 +321,46 @@ def test_agent_chat_resume_auto_apply_uses_existing_queue(monkeypatch):
     api_module.runtime_store.delete_session(session_id)
 
 
-def test_agent_chat_resume_auto_apply_reports_total_limit(monkeypatch):
+def test_agent_chat_resume_auto_apply_empty_queue_can_search_again(monkeypatch):
     import app.api as api_module
     from app.api import _save_session
     from app.agent_graph import initial_agent_state
 
     client = TestClient(app)
-    session_id = f"test-resume-limit-{uuid.uuid4().hex}"
+    session_id = f"test-resume-empty-queue-{uuid.uuid4().hex}"
     state = initial_agent_state()
     state["resume_text"] = "Python Agent resume"
     state["resume_profile"] = {"name": "resume", "raw_text": state["resume_text"], "skills": ["python"]}
     state["zhilian_login"] = {"logged_in": True, "reason": "test"}
-    state["application_settings"] = {"batch_size": 3, "total_limit": 2, "cooldown_seconds": 60}
+    state["application_settings"] = {"batch_size": 3, "cooldown_seconds": 60}
+    state["preferences"] = {"cities": ["成都"], "job_type": "实习", "keywords": ["Python"], "daily_salary": 200}
     state["application_history"] = [
         {"job_id": "job-1", "status": "submitted"},
         {"job_id": "job-2", "status": "submitted"},
     ]
     state["application_automation"] = {"status": "completed", "queued_count": 0}
     _save_session(session_id, state)
-    monkeypatch.setattr(api_module, "_ensure_auto_apply_worker", lambda sid: (_ for _ in ()).throw(AssertionError))
+    monkeypatch.setattr(api_module, "_ensure_auto_apply_worker", lambda sid: None)
+    monkeypatch.setattr(api_module, "_enqueue_auto_applications", lambda session_id, state: None)
+    monkeypatch.setattr(api_module, "_llm_chat_turn_intent", lambda message, state, config: "resume_auto_apply")
 
-    def fail_invoke(state):
-        raise AssertionError("总上限已完成时不应该重新搜索")
+    def fake_invoke(invoked_state):
+        assert invoked_state.get("force_zhilian_search") is True
+        return {
+            **invoked_state,
+            "jobs": [],
+            "events": [*invoked_state.get("events", []), "tool:search_zhilian_jobs"],
+            "assistant_message": "已重新筛选下一批岗位。",
+            "messages": [*invoked_state.get("messages", []), {"role": "assistant", "content": "已重新筛选下一批岗位。"}],
+            "llm_runtime": {"active": True, "provider": "test", "model": "test"},
+        }
 
-    monkeypatch.setattr(api_module.job_agent, "invoke", fail_invoke)
+    monkeypatch.setattr(api_module.job_agent, "invoke", fake_invoke)
     response = client.post(
         "/agent/chat",
         json={
             "session_id": session_id,
             "message": "继续开始投递",
-            "dry_run": False,
             "llm_config": {
                 "enabled": True,
                 "provider": "deepseek",
@@ -367,8 +373,66 @@ def test_agent_chat_resume_auto_apply_reports_total_limit(monkeypatch):
 
     assert response.status_code == 200
     data = response.json()
-    assert "总投递上限 2 个已经完成" in data["assistant_message"]
-    assert data["application_status"]["automation"]["status"] == "completed"
+    assert data["assistant_message"] == "已重新筛选下一批岗位。"
+    assert "tool:search_zhilian_jobs" in data["events"]
+    api_module.runtime_store.delete_session(session_id)
+
+
+def test_agent_chat_continue_with_empty_queue_forces_new_search(monkeypatch):
+    import app.api as api_module
+    from app.api import _save_session
+    from app.agent_graph import initial_agent_state
+    from app.models import JobPreferences
+    from dataclasses import asdict
+
+    client = TestClient(app)
+    session_id = f"test-continue-new-search-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["resume_text"] = "Python Agent resume"
+    state["resume_profile"] = {"name": "resume", "raw_text": state["resume_text"], "skills": ["python"]}
+    state["zhilian_login"] = {"logged_in": True, "reason": "test"}
+    state["preferences"] = asdict(
+        JobPreferences(cities=["成都"], daily_salary=200, salary_basis="daily", job_type="实习", keywords=["Python"])
+    )
+    state["application_settings"] = {"batch_size": 5, "cooldown_seconds": 300}
+    state["application_history"] = [{"job_id": "old-job", "status": "submitted"}]
+    state["application_automation"] = {"status": "completed", "queued_count": 0}
+    _save_session(session_id, state)
+    monkeypatch.setattr(api_module, "_enqueue_auto_applications", lambda session_id, state: None)
+    monkeypatch.setattr(api_module, "_llm_chat_turn_intent", lambda message, state, config: "search_more_jobs")
+
+    def fake_invoke(invoked_state):
+        assert invoked_state.get("force_zhilian_search") is True
+        return {
+            **invoked_state,
+            "jobs": [],
+            "events": [*invoked_state.get("events", []), "tool:search_zhilian_jobs"],
+            "assistant_message": "已重新筛选下一批岗位。",
+            "messages": [*invoked_state.get("messages", []), {"role": "assistant", "content": "已重新筛选下一批岗位。"}],
+            "llm_runtime": {"active": True, "provider": "test", "model": "test"},
+        }
+
+    monkeypatch.setattr(api_module.job_agent, "invoke", fake_invoke)
+    response = client.post(
+        "/agent/chat",
+        json={
+            "session_id": session_id,
+            "message": "继续开始投递",
+            "llm_config": {
+                "enabled": True,
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "test-key",
+                "model": "deepseek-chat",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["assistant_message"] == "已重新筛选下一批岗位。"
+    assert "tool:search_zhilian_jobs" in data["events"]
+    assert "force_zhilian_search" not in api_module.runtime_store.load_session(session_id)
     api_module.runtime_store.delete_session(session_id)
 
 
@@ -378,8 +442,7 @@ def test_agent_chat_preflight_blocks_before_resume_and_zhilian_login():
         "/agent/chat",
         json={
             "session_id": f"test-api-preflight-{uuid.uuid4().hex}",
-            "message": "上海 Python Agent 实习 5-8k",
-            "dry_run": True,
+            "message": "你好，请先介绍一下你能做什么",
             "llm_config": {
                 "enabled": True,
                 "provider": "deepseek",
@@ -411,8 +474,7 @@ def test_agent_session_restore_returns_persisted_messages(monkeypatch):
         "/agent/chat",
         json={
             "session_id": session_id,
-            "message": "上海 Python Agent 实习 5-8k",
-            "dry_run": True,
+            "message": "你好，请先介绍一下你能做什么",
             "llm_config": {
                 "enabled": True,
                 "provider": "deepseek",
@@ -428,7 +490,7 @@ def test_agent_session_restore_returns_persisted_messages(monkeypatch):
 
     assert restored.status_code == 200
     messages = restored.json()["messages"]
-    assert {"role": "user", "content": "上海 Python Agent 实习 5-8k"} in messages
+    assert {"role": "user", "content": "你好，请先介绍一下你能做什么"} in messages
     assert {"role": "assistant", "content": "恢复测试回复"} in messages
 
 
@@ -495,6 +557,38 @@ def test_zhilian_worker_keeps_browser_tasks_on_one_thread():
     assert worker_thread_ids[0] == worker_thread_ids[1]
 
 
+def test_zhilian_worker_retries_after_playwright_asyncio_loop_error(monkeypatch):
+    import app.zhilian_tools as zhilian_tools
+
+    class AliveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    class BrokenWorker:
+        thread = AliveThread()
+
+        def submit(self, fn, *args, **kwargs):
+            raise RuntimeError(
+                "It looks like you are using Playwright Sync API inside the asyncio loop.\n"
+                "Please use the Async API instead."
+            )
+
+    class RetryWorker:
+        thread = AliveThread()
+
+        def submit(self, fn, *args, **kwargs):
+            return fn(*args, **kwargs)
+
+    retry_worker = RetryWorker()
+    monkeypatch.setattr(zhilian_tools, "_ZHILIAN_WORKER", BrokenWorker())
+    monkeypatch.setattr(zhilian_tools, "_ZhilianWorker", lambda: retry_worker)
+
+    result = zhilian_tools._run_on_zhilian_worker(lambda: "login-ok")
+
+    assert result == "login-ok"
+    assert zhilian_tools._ZHILIAN_WORKER is retry_worker
+
+
 def test_apply_uses_selected_persisted_job_without_research(monkeypatch):
     from app.api import _save_session
     from app.agent_graph import initial_agent_state
@@ -529,8 +623,8 @@ def test_apply_uses_selected_persisted_job_without_research(monkeypatch):
     monkeypatch.setattr("app.api.check_zhilian_login", lambda session_id: {"logged_in": True, "reason": "test"})
     monkeypatch.setattr("app.api.job_agent.invoke", lambda state: pytest.fail("投递时不应重新运行 LangGraph 搜索"))
 
-    def fake_apply(job, confirm, dry_run, session_id):
-        called.append((job.job_id, job.title, job.url, confirm, dry_run, session_id))
+    def fake_apply(job, confirm, session_id):
+        called.append((job.job_id, job.title, job.url, confirm, session_id))
         return ApplicationPlan(
             job_id=job.job_id,
             title=job.title,
@@ -548,13 +642,12 @@ def test_apply_uses_selected_persisted_job_without_research(monkeypatch):
             "session_id": session_id,
             "job_ids": ["job-b"],
             "confirm_apply": True,
-            "dry_run": False,
         },
     )
 
     assert response.status_code == 200
     assert called == [
-        ("job-b", "岗位 B", "https://www.zhaopin.com/jobdetail/job-b.htm", True, False, session_id)
+        ("job-b", "岗位 B", "https://www.zhaopin.com/jobdetail/job-b.htm", True, session_id)
     ]
     assert response.json()["application_plans"][0]["job_id"] == "job-b"
     assert response.json()["jobs"][1]["job_id"] == "job-b"
@@ -597,7 +690,7 @@ def test_auto_apply_batches_are_persisted_and_never_repeat(monkeypatch):
     monkeypatch.setattr(api_module, "AUTO_APPLY_COOLDOWN_SECONDS", 0)
     monkeypatch.setattr(api_module, "sleep", lambda seconds: sleeps.append(seconds))
 
-    def fake_apply(job, confirm, dry_run, session_id):
+    def fake_apply(job, confirm, session_id):
         calls.append(job.job_id)
         return ApplicationPlan(
             job_id=job.job_id,
@@ -624,6 +717,59 @@ def test_auto_apply_batches_are_persisted_and_never_repeat(monkeypatch):
     api_module.runtime_store.delete_session(session_id)
 
 
+def test_enqueue_retries_failed_jobs_but_skips_successful(monkeypatch):
+    import app.api as api_module
+    from app.api import _enqueue_auto_applications, _save_session
+    from app.agent_graph import initial_agent_state
+
+    session_id = f"test-retry-failed-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["jobs"] = [
+        {
+            "job_id": "job-success",
+            "title": "成功岗位",
+            "company": "公司 A",
+            "location": "合肥",
+            "salary": "200元/天",
+            "url": "https://www.zhaopin.com/jobdetail/job-success.htm",
+        },
+        {
+            "job_id": "job-failed",
+            "title": "失败岗位",
+            "company": "公司 B",
+            "location": "合肥",
+            "salary": "200元/天",
+            "url": "https://www.zhaopin.com/jobdetail/job-failed.htm",
+        },
+        {
+            "job_id": "job-new",
+            "title": "新岗位",
+            "company": "公司 C",
+            "location": "合肥",
+            "salary": "200元/天",
+            "url": "https://www.zhaopin.com/jobdetail/job-new.htm",
+        },
+    ]
+    state["application_history"] = [
+        {"job_id": "job-success", "title": "成功岗位", "status": "submitted"},
+        {"job_id": "job-failed", "title": "失败岗位", "status": "failed", "reason": "搜索页丢失"},
+    ]
+    _save_session(session_id, state)
+    monkeypatch.setattr(api_module, "_ensure_auto_apply_worker", lambda session_id: None)
+
+    stats = _enqueue_auto_applications(session_id, state)
+
+    restored = api_module.runtime_store.load_session(session_id)
+    assert [item["job_id"] for item in restored["application_queue"]] == ["job-failed", "job-new"]
+    assert stats["searched_count"] == 3
+    assert stats["added_count"] == 2
+    assert stats["skipped_success_count"] == 1
+    assert stats["retry_failed_count"] == 1
+    assert "新增入队 2 个" in restored["assistant_message"]
+    assert "失败过的 1 个岗位会重新尝试" in restored["assistant_message"]
+    api_module.runtime_store.delete_session(session_id)
+
+
 def test_auto_apply_pauses_without_consuming_queue_on_security_verification(monkeypatch):
     import app.api as api_module
     from app.api import _enqueue_auto_applications, _run_auto_apply_queue, _save_session
@@ -646,7 +792,7 @@ def test_auto_apply_pauses_without_consuming_queue_on_security_verification(monk
     monkeypatch.setattr(
         api_module,
         "apply_zhilian_job",
-        lambda job, confirm, dry_run, session_id: (_ for _ in ()).throw(RuntimeError("智联触发安全验证，请确认您是真人")),
+        lambda job, confirm, session_id: (_ for _ in ()).throw(RuntimeError("智联触发安全验证，请确认您是真人")),
     )
 
     _enqueue_auto_applications(session_id, state)
@@ -656,4 +802,146 @@ def test_auto_apply_pauses_without_consuming_queue_on_security_verification(monk
     assert restored["application_automation"]["status"] == "verification_required"
     assert len(restored["application_queue"]) == 1
     assert restored.get("application_history", []) == []
+    api_module.runtime_store.delete_session(session_id)
+
+
+def test_auto_apply_stops_without_consuming_queue_when_browser_closed(monkeypatch):
+    import app.api as api_module
+    from app.api import _enqueue_auto_applications, _run_auto_apply_queue, _save_session
+    from app.agent_graph import initial_agent_state
+
+    session_id = f"test-browser-closed-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["jobs"] = [
+        {
+            "job_id": "job-closed",
+            "title": "岗位",
+            "company": "公司",
+            "location": "成都",
+            "salary": "200元/天",
+            "url": "https://www.zhaopin.com/jobdetail/job-closed.htm",
+        }
+    ]
+    _save_session(session_id, state)
+    monkeypatch.setattr(api_module, "_ensure_auto_apply_worker", lambda session_id: None)
+    monkeypatch.setattr(
+        api_module,
+        "apply_zhilian_job",
+        lambda job, confirm, session_id: (_ for _ in ()).throw(
+            RuntimeError("智联浏览器页面已关闭，请重新点击检查登录并搜索岗位后再继续投递。")
+        ),
+    )
+
+    _enqueue_auto_applications(session_id, state)
+    _run_auto_apply_queue(session_id)
+
+    restored = api_module.runtime_store.load_session(session_id)
+    assert restored["application_automation"]["status"] == "browser_closed"
+    assert len(restored["application_queue"]) == 1
+    assert restored["application_queue"][0]["job_id"] == "job-closed"
+    assert restored.get("application_history", []) == []
+    api_module.runtime_store.delete_session(session_id)
+
+
+def test_application_status_does_not_restart_after_browser_closed(monkeypatch):
+    import app.api as api_module
+    from app.agent_graph import initial_agent_state
+
+    client = TestClient(app)
+    session_id = f"test-browser-closed-status-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["application_queue"] = [{"job_id": "job-closed", "title": "岗位"}]
+    state["application_automation"] = {"status": "browser_closed", "queued_count": 1, "last_error": "浏览器关闭"}
+    api_module._save_session(session_id, state)
+    monkeypatch.setattr(
+        api_module,
+        "_ensure_auto_apply_worker",
+        lambda session_id: (_ for _ in ()).throw(AssertionError("browser_closed 不应自动重启 worker")),
+    )
+
+    response = client.get(f"/agent/application-status/{session_id}")
+
+    assert response.status_code == 200
+    assert response.json()["automation"]["status"] == "browser_closed"
+    api_module.runtime_store.delete_session(session_id)
+
+
+def test_run_control_pauses_current_run():
+    import app.api as api_module
+    from app.agent_graph import initial_agent_state
+
+    client = TestClient(app)
+    session_id = f"test-run-pause-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["current_run"] = {"run_id": "run-active", "type": "chat", "stage": "agent_invoking", "status": "running"}
+    api_module._save_session(session_id, state)
+
+    response = client.post(f"/agent/run-control/{session_id}", json={"action": "pause_current_run"})
+
+    assert response.status_code == 200
+    restored = api_module.runtime_store.load_session(session_id)
+    assert response.json()["cancelled"] is True
+    assert restored["current_run"]["cancel_requested"] is True
+    assert restored["current_run"]["status"] == "cancelling"
+    api_module.runtime_store.delete_session(session_id)
+
+
+def test_run_control_pauses_auto_apply_queue_without_consuming_it(monkeypatch):
+    import app.api as api_module
+    from app.agent_graph import initial_agent_state
+
+    client = TestClient(app)
+    session_id = f"test-auto-pause-control-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["application_queue"] = [{"job_id": "job-1", "url": "https://www.zhaopin.com/jobdetail/job-1.htm"}]
+    state["application_automation"] = {"status": "cooling", "queued_count": 1}
+    api_module._save_session(session_id, state)
+    monkeypatch.setattr(api_module, "_ensure_auto_apply_worker", lambda session_id: (_ for _ in ()).throw(AssertionError))
+
+    response = client.post(f"/agent/run-control/{session_id}", json={"action": "pause_current_run"})
+    status = client.get(f"/agent/application-status/{session_id}")
+
+    assert response.status_code == 200
+    restored = api_module.runtime_store.load_session(session_id)
+    assert restored["application_automation"]["status"] == "paused"
+    assert len(restored["application_queue"]) == 1
+    assert status.json()["automation"]["status"] == "paused"
+    api_module.runtime_store.delete_session(session_id)
+
+
+def test_agent_chat_reports_llm_timeout_separately(monkeypatch):
+    import app.api as api_module
+    from app.agent_graph import initial_agent_state
+    from app.llm import LLMTimeoutError
+
+    session_id = f"test-llm-timeout-{uuid.uuid4().hex}"
+    state = initial_agent_state()
+    state["resume_text"] = "resume"
+    state["resume_profile"] = {"name": "Candidate", "raw_text": "resume"}
+    state["zhilian_login"] = {"logged_in": True, "reason": "test"}
+    api_module._save_session(session_id, state)
+    monkeypatch.setattr(
+        api_module,
+        "_classify_chat_turn_intent",
+        lambda *args, **kwargs: (_ for _ in ()).throw(LLMTimeoutError("模型请求在 45 秒后超时，请重试。")),
+    )
+
+    response = TestClient(app).post(
+        "/agent/chat",
+        json={
+            "session_id": session_id,
+            "message": "合肥，日薪100",
+            "llm_config": {
+                "enabled": True,
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com",
+                "api_key": "test-key",
+                "model": "deepseek-chat",
+            },
+        },
+    )
+
+    assert response.status_code == 504
+    assert "模型响应超时" in response.json()["detail"]
+    assert "招聘平台" not in response.json()["detail"]
     api_module.runtime_store.delete_session(session_id)

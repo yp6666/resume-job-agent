@@ -87,6 +87,7 @@
               <input id="resumePdf" name="resumePdf" type="file" accept=".pdf,.txt,.md" hidden />
               <label class="upload-button" for="resumePdf" title="上传简历 PDF、Markdown 或文本"><span aria-hidden="true">＋</span><span>上传简历</span></label>
               <span class="composer-hint">Enter 发送，Shift + Enter 换行</span>
+              <button id="pauseRun" class="pause-button" type="button" hidden>暂停当前操作</button>
               <button id="agentChat" class="send-button" type="submit">发送</button>
             </div>
           </form>
@@ -112,10 +113,6 @@
               <span class="settings-label">每批投递</span>
               <span class="automation-number"><input id="automationBatchSize" type="number" min="1" max="10" value="5" required><small>个</small></span>
             </label>
-            <label for="automationTotalLimit">
-              <span class="settings-label">总上限</span>
-              <span class="automation-number"><input id="automationTotalLimit" type="number" min="1" max="100" value="20" required><small>个</small></span>
-            </label>
             <label for="automationCooldownMinutes">
               <span class="settings-label">批次休息</span>
               <span class="automation-number"><input id="automationCooldownMinutes" type="number" min="0" max="120" value="5" required><small>分钟</small></span>
@@ -128,7 +125,7 @@
           <div><strong id="automationStatus">尚未开始</strong><small id="automationMeta">完成搜索后自动启动</small></div>
         </div>
         <section class="application-stats" aria-label="投递统计">
-          <div><strong id="applicationAttempted">0</strong><span>已尝试</span></div>
+          <div><strong id="applicationAttempted">0</strong><span>已投递</span></div>
           <div><strong id="applicationQueued">0</strong><span>队列剩余</span></div>
           <div><strong id="applicationSalaryRange">暂无</strong><span>薪资覆盖</span></div>
         </section>

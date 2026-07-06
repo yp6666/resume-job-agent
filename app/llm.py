@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import socket
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -80,7 +81,7 @@ class LLMConfig:
     api_key: str = ""
     model: str = ""
     enabled: bool = False
-    timeout: int = 20
+    timeout: int = 45
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any] | None) -> "LLMConfig":
@@ -94,7 +95,7 @@ class LLMConfig:
             api_key=str(data.get("api_key") or ""),
             model=str(data.get("model") or preset.get("default_model") or ""),
             enabled=bool(data.get("enabled", provider != "offline")),
-            timeout=int(data.get("timeout") or 20),
+            timeout=max(5, min(180, int(data.get("timeout") or 45))),
         )
 
     def redacted(self) -> dict[str, Any]:
@@ -206,19 +207,39 @@ class OpenAICompatibleLLM:
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         request = Request(url, data=body, headers=headers, method=method)
-        try:
-            with urlopen(request, timeout=self.config.timeout) as response:
-                raw = response.read().decode("utf-8")
-        except HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="ignore")
-            raise LLMError(f"LLM HTTP {exc.code}: {detail}") from exc
-        except URLError as exc:
-            raise LLMError(f"LLM connection failed: {exc.reason}") from exc
+        raw = ""
+        for attempt in range(2):
+            try:
+                with urlopen(request, timeout=self.config.timeout) as response:
+                    raw = response.read().decode("utf-8")
+                break
+            except HTTPError as exc:
+                detail = exc.read().decode("utf-8", errors="ignore")
+                raise LLMError(f"LLM HTTP {exc.code}: {detail}") from exc
+            except URLError as exc:
+                if _is_timeout_error(exc) and attempt == 0:
+                    continue
+                if _is_timeout_error(exc):
+                    raise LLMTimeoutError(f"模型请求在 {self.config.timeout} 秒后超时，请重试。") from exc
+                raise LLMError(f"LLM connection failed: {exc.reason}") from exc
+            except (TimeoutError, socket.timeout) as exc:
+                if attempt == 0:
+                    continue
+                raise LLMTimeoutError(f"模型请求在 {self.config.timeout} 秒后超时，请重试。") from exc
         return json.loads(raw or "{}")
 
 
 class LLMError(RuntimeError):
     pass
+
+
+class LLMTimeoutError(LLMError):
+    pass
+
+
+def _is_timeout_error(exc: URLError) -> bool:
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower()
 
 
 def identify_provider(base_url: str, model: str = "") -> str:

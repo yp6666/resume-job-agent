@@ -30,6 +30,19 @@ CITY_CODES = {
     "远程": "530",
 }
 
+CITY_FILTER_TRIGGER_SELECTORS = [
+    ".content-s__item",
+    "a.content-s__item__text",
+    ".query-select-comp__content__text",
+    "[class*='query-select'] [class*='content'][class*='text']",
+    "[class*='city'] [class*='select']",
+]
+OTHER_CITY_INPUT_SELECTORS = [
+    "input[placeholder*='地区名称']",
+    "input[placeholder*='城市名称']",
+    "input[placeholder*='输入地区']",
+]
+
 SALARY_CODES = {
     "0-3k": "0",
     "3-5k": "1",
@@ -117,13 +130,17 @@ class _ZhilianWorker:
         self.thread.start()
 
     def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        if self.thread_id == get_ident():
-            return fn(*args, **kwargs)
         future: Future = Future()
         self.queue.put((fn, args, kwargs, future))
         return future.result()
 
     def _run(self) -> None:
+        try:
+            import asyncio
+
+            asyncio.set_event_loop(None)
+        except Exception:
+            pass
         self.thread_id = get_ident()
         while True:
             fn, args, kwargs, future = self.queue.get()
@@ -140,7 +157,26 @@ def _run_on_zhilian_worker(fn: Any, *args: Any, **kwargs: Any) -> Any:
         if _ZHILIAN_WORKER is None or not _ZHILIAN_WORKER.thread.is_alive():
             _ZHILIAN_WORKER = _ZhilianWorker()
         worker = _ZHILIAN_WORKER
-    return worker.submit(fn, *args, **kwargs)
+    try:
+        return worker.submit(fn, *args, **kwargs)
+    except Exception as exc:
+        if not _is_playwright_asyncio_loop_error(exc):
+            raise
+        _forget_zhilian_browser_sessions()
+        with _ZHILIAN_WORKER_LOCK:
+            if _ZHILIAN_WORKER is worker:
+                _ZHILIAN_WORKER = _ZhilianWorker()
+            retry_worker = _ZHILIAN_WORKER
+        return retry_worker.submit(fn, *args, **kwargs)
+
+
+def _is_playwright_asyncio_loop_error(exc: Exception) -> bool:
+    return "Playwright Sync API inside the asyncio loop" in str(exc)
+
+
+def _forget_zhilian_browser_sessions() -> None:
+    with _ZHILIAN_SESSION_LOCK:
+        _ZHILIAN_SESSIONS.clear()
 
 
 def parse_resume_pdf_bytes(content: bytes, filename: str = "resume.pdf") -> ResumeProfile:
@@ -242,7 +278,7 @@ def missing_preference_fields(prefs: JobPreferences) -> list[str]:
     missing = []
     if not prefs.cities:
         missing.append("城市")
-    if prefs.salary_min is None and prefs.salary_max is None:
+    if prefs.salary_min is None and prefs.salary_max is None and prefs.daily_salary is None:
         missing.append("期望薪资")
     if not prefs.job_type:
         missing.append("实习/全职")
@@ -269,15 +305,12 @@ def search_zhilian_jobs(
     prefs: JobPreferences,
     resume: ResumeProfile | None = None,
     limit: int = 5,
-    dry_run: bool = True,
     session_id: str = "default",
 ) -> list[ZhilianJob]:
-    if dry_run:
-        return []
     return _search_zhilian_with_playwright(prefs, limit, session_id=session_id)
 
 
-def apply_zhilian_job(job: ZhilianJob, confirm: bool = False, dry_run: bool = True, session_id: str = "default") -> ApplicationPlan:
+def apply_zhilian_job(job: ZhilianJob, confirm: bool = False, session_id: str = "default") -> ApplicationPlan:
     if not confirm:
         return ApplicationPlan(
             job_id=job.job_id,
@@ -286,16 +319,6 @@ def apply_zhilian_job(job: ZhilianJob, confirm: bool = False, dry_run: bool = Tr
             url=job.url,
             status="needs_confirmation",
             reason="投递前需要用户明确确认，当前只生成投递计划。",
-        )
-    if dry_run:
-        return ApplicationPlan(
-            job_id=job.job_id,
-            title=job.title,
-            company=job.company,
-            url=job.url,
-            status="dry_run_ready",
-            reason="已通过确认校验；dry-run 模式不会真正点击智联投递按钮。",
-            requires_confirmation=False,
         )
     return _apply_zhilian_with_playwright(job, session_id=session_id)
 
@@ -346,6 +369,12 @@ def _search_zhilian_with_playwright_impl(prefs: JobPreferences, limit: int, sess
             try:
                 _bring_page_to_front(page)
                 _open_keyword_search(page, url, keyword)
+                if city not in CITY_CODES:
+                    _select_search_city(page, city)
+                    if not _is_keyword_search_page(page, keyword):
+                        raise RuntimeError(
+                            f"智联切换到城市“{city}”后没有保留搜索关键词，已停止读取岗位。"
+                        )
                 _raise_if_security_verification(page)
                 if not _is_zhilian_logged_in(page):
                     raise RuntimeError("请先在弹出的智联招聘窗口完成登录/注册，再回到对话继续搜索。")
@@ -367,11 +396,15 @@ def _search_zhilian_with_playwright_impl(prefs: JobPreferences, limit: int, sess
         parsed_jobs: list[ZhilianJob] = []
         seen_job_ids: set[str] = set()
         rows = _read_visible_job_cards(page, max(limit * 5, limit))
+        wrong_city_rows: list[dict[str, str]] = []
         for row in rows:
             title = str(row.get("title") or "未知岗位").strip()
             href = str(row.get("url") or "").strip()
             job_id = _job_id_from_url(href)
             if not href or not job_id or job_id in seen_job_ids:
+                continue
+            if not _job_row_matches_city(row, city):
+                wrong_city_rows.append(row)
                 continue
             seen_job_ids.add(job_id)
             parsed_jobs.append(
@@ -391,6 +424,14 @@ def _search_zhilian_with_playwright_impl(prefs: JobPreferences, limit: int, sess
         # 关键词、城市、薪资和职位类型已经由智联页面完成筛选。
         # 保留平台排序，避免本地文本打分把有效岗位误删成 0 条。
         jobs = parsed_jobs[:limit]
+        if rows and not jobs and wrong_city_rows:
+            visible_locations = "、".join(
+                dict.fromkeys(str(row.get("location") or "未知地点").strip() for row in wrong_city_rows[:5])
+            )
+            raise RuntimeError(
+                f"智联页面没有返回目标城市“{city}”的岗位，当前页面地点为：{visible_locations}。"
+                "已停止读取，避免把其他城市岗位加入投递队列。"
+            )
     return jobs
 
 
@@ -731,6 +772,115 @@ def _open_keyword_search(page: Any, url: str, keyword: str) -> None:
     )
 
 
+def _select_search_city(page: Any, city: str) -> None:
+    """Select the requested city and fail closed instead of silently using Beijing."""
+    if city in CITY_CODES:
+        return
+
+    try:
+        page.wait_for_selector(".content-s__item", state="visible", timeout=12_000)
+    except Exception as exc:
+        raise RuntimeError(f"智联城市筛选组件未加载，无法选择“{city}”。") from exc
+    trigger = _city_filter_trigger(page)
+    if trigger is None:
+        raise RuntimeError(f"未找到智联城市筛选入口，无法选择“{city}”。")
+    trigger.click(timeout=5_000)
+
+    city_input = _other_city_input(page)
+    if city_input is None:
+        raise RuntimeError(
+            f"智联城市列表中没有“{city}”，且未找到“其他国内外地区”的输入框，已停止搜索。"
+        )
+    city_input.click(timeout=3_000)
+    city_input.fill(city, timeout=5_000)
+    _set_input_value_for_framework(city_input, city)
+    page.wait_for_timeout(400)
+
+    selected = _click_city_suggestion(page, city)
+    if not selected:
+        try:
+            city_input.press("Enter", timeout=3_000)
+            selected = True
+        except Exception:
+            selected = False
+    if not selected:
+        raise RuntimeError(f"智联未显示城市“{city}”的可选项，已停止搜索。")
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=10_000)
+    except Exception:
+        pass
+    page.wait_for_timeout(1_200)
+
+
+def _city_filter_trigger(page: Any) -> Any | None:
+    for selector in CITY_FILTER_TRIGGER_SELECTORS:
+        try:
+            locators = page.locator(selector)
+            for index in range(min(locators.count(), 12)):
+                locator = locators.nth(index)
+                if not locator.is_visible(timeout=500):
+                    continue
+                if selector in {".content-s__item", "a.content-s__item__text"}:
+                    return locator
+                text = str(locator.inner_text(timeout=500) or "").strip()
+                if text in CITY_CODES or text.rstrip("市") in CITY_CODES:
+                    return locator
+        except Exception:
+            continue
+    return None
+
+
+def _other_city_input(page: Any) -> Any | None:
+    for selector in OTHER_CITY_INPUT_SELECTORS:
+        try:
+            locators = page.locator(selector)
+            for index in range(min(locators.count(), 5)):
+                locator = locators.nth(index)
+                if locator.is_visible(timeout=500) and locator.is_enabled(timeout=500):
+                    return locator
+        except Exception:
+            continue
+    return None
+
+
+def _click_city_suggestion(page: Any, city: str) -> bool:
+    for selector in (
+        "a.query-other-city__list__item__a",
+        ".query-other-city__list li a",
+        ".query-other-city__list__item",
+    ):
+        try:
+            matches = page.locator(selector)
+            for index in range(min(matches.count(), 8)):
+                locator = matches.nth(index)
+                if not locator.is_visible(timeout=500):
+                    continue
+                if str(locator.inner_text(timeout=500) or "").strip() != city:
+                    continue
+                locator.click(timeout=3_000)
+                return True
+        except Exception:
+            continue
+    try:
+        matches = page.get_by_text(city, exact=True)
+        for index in range(min(matches.count(), 8)):
+            locator = matches.nth(index)
+            if not locator.is_visible(timeout=500):
+                continue
+            locator.click(timeout=3_000)
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _job_row_matches_city(row: dict[str, str], city: str) -> bool:
+    if not city or city == "远程":
+        return True
+    location = re.sub(r"\s+", "", str(row.get("location") or ""))
+    return city.rstrip("市") in location
+
+
 def _run_keyword_search_on_current_page(page: Any, keyword: str) -> None:
     _type_search_keyword(page, keyword)
     if _trigger_search(page, keyword):
@@ -872,33 +1022,46 @@ def _restore_search_page_after_detail(page: Any, search_url: str, job: ZhilianJo
 def _apply_zhilian_with_playwright_impl(job: ZhilianJob, session_id: str = "default") -> ApplicationPlan:
     if not job.url:
         raise ValueError("岗位缺少智联详情页 URL，无法投递。")
-    with _ZHILIAN_SESSION_LOCK:
-        page = _zhilian_search_results_page(session_id)
-        _bring_page_to_front(page)
-        _raise_if_security_verification(page)
-        if not _is_zhilian_logged_in(page):
-            raise RuntimeError("请先在弹出的智联招聘窗口完成登录/注册，再继续投递。")
-        card = _find_live_job_card(page, job)
-        submitted = card.get_by_role("button", name="已投递", exact=True)
-        if submitted.count() == 1 and submitted.is_visible(timeout=1_000):
-            return ApplicationPlan(
-                job_id=job.job_id,
-                title=job.title,
-                company=job.company,
-                url=job.url,
-                status="already_submitted",
-                reason="智联当前搜索页显示该岗位已经投递。",
-                requires_confirmation=False,
-            )
-        apply_button = card.get_by_role("button", name="立即投递", exact=True)
-        if apply_button.count() != 1 or not apply_button.is_visible(timeout=2_000):
-            raise RuntimeError("已选岗位卡片没有唯一可见的“立即投递”按钮，已停止操作。")
-        search_url = _search_results_url_without_et(_safe_current_url(page))
-        confirmation_page = _click_apply_and_wait_for_confirmation(page, apply_button)
-        if not _apply_confirmed(confirmation_page, page, job):
-            raise RuntimeError(f"点击投递后未检测到智联成功确认，已停止记录该岗位（{job.title}）。")
-        _restore_search_page_after_apply(page, search_url)
-        _bring_page_to_front(page)
+    try:
+        with _ZHILIAN_SESSION_LOCK:
+            page = _zhilian_search_results_page(session_id)
+            if page is None or page.is_closed():
+                raise RuntimeError("智联浏览器页面已关闭，请重新点击检查登录并搜索岗位后再继续投递。")
+            current_url = _safe_current_url(page)
+            if not current_url or current_url == "about:blank" or not _page_is_search_path(page):
+                raise RuntimeError("智联搜索页已关闭或丢失，请重新搜索岗位后再继续投递。")
+            _bring_page_to_front(page)
+            _raise_if_security_verification(page)
+            if not _is_zhilian_logged_in(page):
+                raise RuntimeError("请先在弹出的智联招聘窗口完成登录/注册，再继续投递。")
+            card = _find_live_job_card(page, job)
+            submitted = card.get_by_role("button", name="已投递", exact=True)
+            if submitted.count() == 1 and submitted.is_visible(timeout=1_000):
+                return ApplicationPlan(
+                    job_id=job.job_id,
+                    title=job.title,
+                    company=job.company,
+                    url=job.url,
+                    status="already_submitted",
+                    reason="智联当前搜索页显示该岗位已经投递。",
+                    requires_confirmation=False,
+                )
+            apply_button = card.get_by_role("button", name="立即投递", exact=True)
+            if apply_button.count() != 1 or not apply_button.is_visible(timeout=2_000):
+                raise RuntimeError("已选岗位卡片没有唯一可见的“立即投递”按钮，已停止操作。")
+            search_url = _search_results_url_without_et(_safe_current_url(page))
+            confirmation_page = _click_apply_and_wait_for_confirmation(page, apply_button)
+            if not _apply_confirmed(confirmation_page, page, job):
+                raise RuntimeError(f"点击投递后未检测到智联成功确认，已停止记录该岗位（{job.title}）。")
+            _restore_search_page_after_apply(page, search_url)
+            _bring_page_to_front(page)
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        if _target_closed_error(exc):
+            _reset_zhilian_session_browser(session_id)
+            raise RuntimeError("智联浏览器页面已关闭，请重新点击检查登录并搜索岗位后再继续投递。") from exc
+        raise
     return ApplicationPlan(
         job_id=job.job_id,
         title=job.title,
